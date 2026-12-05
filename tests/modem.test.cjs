@@ -253,3 +253,37 @@ test('compact RPC accepts the maximum fragmented request and rejects oversize JS
   return packets.length===96&&result.text===message.text;
  })()`),true);assert.throws(()=>a.run(`rpcPackets({text:'a'.repeat(16374)},RPC_PACKET)`),/过长/);
 });
+
+test('binary tuning messages preserve all fields through 64-byte waveform frames',()=>{
+ const a=app();const result=a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true),sid='00000000ffffffff';let checked=0;
+  for(const fast of [false,true])for(const method of TUNE_METHODS)for(const type of ['request','response']){
+   const spec={low:100,high:22000,fft:4096,cp:3,mode:6,fec:3};
+   const params=method==='TUNE_PREPARE'?{spec,count:8,direction:'download',id:0xffffffff}:method==='TUNE_DOWN'?{id:0}:{};
+   const data=method==='TUNE_BEGIN'?{maxFrequency:22000}:method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:7}:{closed:true};
+   const m={v:9,sid,rid:0xffffffff,method,type,compact:true,fast,...(type==='request'?{params}:{ok:true,data})};
+   const bytes=tunePacket(m),decoded=demodulatePacket(modulateFrame(bytes,p),0,p)?.rpc;
+   if(bytes.length!==64||!decoded||decoded.sid!==sid||decoded.rid!==m.rid||decoded.v!==9||decoded.fast!==fast||decoded.method!==method||decoded.type!==type)return false;
+   if(JSON.stringify(type==='request'?decoded.params:decoded.data)!==JSON.stringify(type==='request'?params:data))return false;
+   checked++;
+  }
+  return checked===20;
+ })()`);assert.equal(result,true);
+});
+test('streaming short receiver distinguishes binary tuning messages from packet feedback and rejects corrupt tuning',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true);
+  const m={v:9,sid:'0123456789abcdef',rid:42,method:'TUNE_BEGIN',type:'request',compact:true,fast:true,params:{}};
+  const good=tunePacket(m),bad=good.slice();bad[HEADER+4]^=1;
+  if(parseTunePacket(bad)!==null)return false;
+  const invalid=good.slice();invalid[HEADER+1]=255;view(invalid).setUint32(60,crc32(invalid.subarray(0,60)),true);
+  if(parseTunePacket(invalid)!==null)return false;
+  const control=controlPacket({kind:'poll',short:true,id:4,seq:1,start:0,size:1,count:1,bitmap:Uint8Array.of(128)});
+  const found=[],r=new Receiver(packet=>{found.push(packet.rpc?.method||packet.kind);return false;},p);
+  for(const frame of [good,bad,control]){
+   const wave=modulateFrame(frame,p),all=new Float32Array(wave.length+12000);all.set(wave,2048);
+   for(let i=0;i<all.length;i+=2048)r.push(all.subarray(i,i+2048));
+  }
+  return JSON.stringify(found)===JSON.stringify(['TUNE_BEGIN','poll']);
+ })()`),true);
+});

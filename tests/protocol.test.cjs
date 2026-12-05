@@ -4,7 +4,7 @@ const fs=require('node:fs');const path=require('node:path');const vm=require('no
 function environment(){
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,console,setTimeout,clearTimeout,Blob});
  for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
- const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
+ const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,TUNE_TIMING,TUNE_DATA_TIMING,tunePacket,parseTunePacket,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
  return {api,context};
 }
 class TestFiles{
@@ -24,10 +24,11 @@ class Transport{
  async stop(){this.started=false;}
  deliver(packet){if(this.peer.started)this.peer.receive(packet);}
  async sendMessage(message,profile,signal){
-  if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'rpc',message,profile});
+  if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'rpc',message:{...message},profile});
   if(this.options.dropMessage?.(message))return;
- for(const bytes of this.api.rpcPackets(message,profile.packetBytes)){
+ for(const bytes of profile.short?[this.api.tunePacket(message)]:this.api.rpcPackets(message,profile.packetBytes)){
    if(this.options.wave){this.deliver(this.api.demodulatePacket(this.api.modulateFrame(bytes,profile),0,profile));}
+   else if(profile.short)this.deliver({rpc:this.api.parseTunePacket(bytes)});
    else{const f=this.api.view(bytes);this.deliver({message:true,id:f.getUint32(4,true),index:f.getUint16(8,true),count:f.getUint16(10,true),block:bytes.slice(this.api.HEADER,this.api.HEADER+f.getUint16(12,true))});}
   }
  }
@@ -36,8 +37,8 @@ class Transport{
   if(this.options.dropControl?.(frame))return;
   this.deliver(this.options.wave?this.api.demodulatePacket(this.api.modulateFrame(this.api.controlPacket(frame),profile),0,profile):{...frame,control:true});
  }
- async sendData(record,info,indexes,profile,signal,onPlayed){
-  for(const index of indexes){if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'data',index,profile});
+ async sendData(record,info,indexes,profile,signal,onPlayed,timing){
+  for(const index of indexes){if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'data',index,profile,timing});
    if(!this.options.dropData?.(index,profile)){
     const block=record.subarray(index*512,(index+1)*512);
     this.deliver(this.options.wave?this.api.demodulatePacket(this.api.modulatePacket(block,info.id,index,info.count,profile),0,profile):{id:info.id,index,count:info.count,block,profile});
@@ -321,7 +322,7 @@ test('detailed tuning retains working 16-QAM when higher QAM orders fail longer 
  const result=await tuner.run(22000,true);
  assert.equal(result.download.options.spec.mode,4);assert.equal(result.download.received,8);
 });
-test('quick negotiation halves clean-link audio time while keeping eight-packet verification',async t=>{
+test('quick negotiation halves the previous 19-second audio budget while keeping eight-packet verification',async t=>{
  const {client,a,b,api}=await pair(t);const result=await client.negotiate();
  assert.equal(result.download.options.spec.mode,6);assert.equal(result.tested,1);
  assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
@@ -331,10 +332,13 @@ test('quick negotiation halves clean-link audio time while keeping eight-packet 
  assert.equal(requests.includes('TUNE_UP_RESULT'),false);
  assert.equal(a.log.filter(x=>x.kind==='data').length,8);
  const logs=[...a.log,...b.log],dataSeconds=logs.filter(x=>x.kind==='data').reduce((n,x)=>n+x.profile.frame/48000,0);
- const rpcSeconds=logs.filter(x=>x.kind==='rpc').reduce((n,x)=>n+api.rpcPackets(x.message,x.profile.packetBytes).length*x.profile.frame/48000+0.95,0);
- // Previous clean path: 12 full RPC frames, four data trains, 20 probes.
- const oldSeconds=12*(api.CONTACT_PROFILE.frame/48000+0.95)+4*0.8+20*a.log.find(x=>x.kind==='data').profile.frame/48000;
- assert.ok(rpcSeconds+dataSeconds+2*0.8<oldSeconds/2);
+ const rpcSeconds=logs.filter(x=>x.kind==='rpc').reduce((n,x)=>n+(x.profile.short?1:api.rpcPackets(x.message,x.profile.packetBytes).length)*x.profile.frame/48000+
+   (x.profile.short&&x.message.fast?api.TUNE_TIMING.lead+api.TUNE_TIMING.tail:0.95),0);
+ // Previous path: nine 192-byte frames, eight message turnarounds, two data trains.
+ const oldSeconds=9*api.CONTACT_RPC.frame/48000+8*0.95+2*0.8+dataSeconds;
+ const seconds=rpcSeconds+dataSeconds+2*api.TUNE_DATA_TIMING.lead;
+ assert.ok(seconds<oldSeconds/2);assert.ok(seconds<9.5);
+ assert.ok(logs.filter(x=>x.kind==='rpc').every(x=>x.profile.short&&x.message.fast));
 });
 test('quick tuning falls back to a verified robust candidate after fast profiles fail final verification',async()=>{
  const {api}=environment(),calls=[];
@@ -484,4 +488,32 @@ test('manual small windows grow only when adaptation is enabled',async t=>{
   const sizes=a.log.filter(x=>x.kind==='poll').map(x=>x.frame.size);
   assert.deepEqual(sizes.slice(0,3),adaptive?[16,16,32]:[16,16,16]);
  }
+});
+
+test('lost tuning response switches to guarded timing without replaying verified probe trains',async t=>{
+ let lost=false;const {client,server,a,b}=await pair(t,{}, {dropMessage:m=>{
+  if(m.method==='TUNE_PREPARE'&&!lost){lost=true;return true;}return false;
+ }});
+ const result=await client.negotiate();assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ const prepare=a.log.filter(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE');
+ assert.deepEqual(prepare.map(x=>x.message.fast),[true,false]);
+ for(const transport of [a,b]){
+  const data=transport.log.filter(x=>x.kind==='data');assert.equal(data.length,8);
+  assert.ok(data.every(x=>x.timing===undefined));
+ }
+ assert.equal(server.active,null);
+});
+test('binary tuning errors retain their full text in regular RPC and cleanly release sessions',async t=>{
+ const {client,server,b}=await pair(t);const original=server.handleRequest.bind(server);
+ server.handleRequest=async m=>{if(m.method==='TUNE_PREPARE')throw new Error('测试设备错误：'+ '详细原因'.repeat(30));return original(m);};
+ await assert.rejects(client.negotiate(),/测试设备错误：详细原因/);
+ assert.ok(b.log.some(x=>x.kind==='rpc'&&x.message.error&&!x.profile.short));
+ assert.equal(client.active,null);assert.equal(server.active,null);
+});
+test('fast tuning does not shorten file data or bitmap feedback timing',async t=>{
+ const {client,a,b}=await pair(t);const result=await client.negotiate();
+ assert.ok(a.log.some(x=>x.kind==='data'&&x.timing?.lead===0.25));
+ a.log=[];b.log=[];await client.transact('put',result.upload.options,file('standard.bin',new Uint8Array(1000)));
+ assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.timing===undefined));
+ assert.ok([...a.log,...b.log].filter(x=>x.kind==='rpc').every(x=>!x.profile.short));
 });

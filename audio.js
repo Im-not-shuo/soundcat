@@ -91,18 +91,19 @@ class AudioTransport {
   }
   sendMessage(message,profile,signal) {
     return this.enqueue(async check=>{
-      const packets=rpcPackets(message,profile.packetBytes);
-      for(let i=0;i<packets.length;i++)await this.play(modulateFrame(packets[i],profile),check,i?0:0.7,i===packets.length-1?0.25:0);
+      const packets=profile.short?[tunePacket(message)]:rpcPackets(message,profile.packetBytes);
+      const timing=profile.short&&message.fast?TUNE_TIMING:{lead:0.7,tail:0.25};
+      for(let i=0;i<packets.length;i++)await this.play(modulateFrame(packets[i],profile),check,i?0:timing.lead,i===packets.length-1?timing.tail:0);
     },signal);
   }
   sendControl(frame,profile,signal) {
     return this.enqueue(check=>this.play(modulateFrame(controlPacket(frame),profile),check),signal);
   }
-  sendData(record,info,indexes,profile,signal,onPlayed) {
+  sendData(record,info,indexes,profile,signal,onPlayed,timing={lead:0.8,tail:0}) {
     return this.enqueue(async check=>{
       for(let i=0;i<indexes.length;i++) {
         check();const index=indexes[i],block=record.subarray(index*PAYLOAD,(index+1)*PAYLOAD);
-        await this.play(modulatePacket(block,info.id,index,info.count,profile),check,i?0:0.8,0);
+        await this.play(modulatePacket(block,info.id,index,info.count,profile),check,i?0:timing.lead,i===indexes.length-1?timing.tail:0);
         onPlayed();
       }
     },signal);

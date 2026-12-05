@@ -106,6 +106,10 @@ const CONFIG_SIGNATURE = 0xa400;
 const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
+const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT'];
+const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
+const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x33544353; // SCT3
 const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
@@ -825,6 +829,9 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
   const magic = fields.getUint32(0, true);
   const id = fields.getUint32(4, true);
   const known = profile.legacy && channel.differential ? getProfile(1, 1, 3, 3, 0) : profile;
+  if(magic===TUNE_MAGIC&&profile.custom&&profile.short) {
+    const rpc=parseTunePacket(packet);return rpc?{rpc}:null;
+  }
   if (magic === MESSAGE_MAGIC && profile.custom && !profile.short) {
     const index = fields.getUint16(8, true), count = fields.getUint16(10, true);
     const length = fields.getUint16(12, true);
@@ -1101,6 +1108,50 @@ function transferProfiles(spec, adaptive) {
   }
   return specs.map(s => customProfile(s));
 }
+function tunePacket(message) {
+  if(!message.compact||message.error||message.ok===false)return null;
+  const method=TUNE_METHODS.indexOf(message.method),response=message.type==='response';
+  if(method<0||(!response&&message.type!=='request')||!Number.isInteger(message.v)||message.v<1||message.v>255||
+    !/^[0-9a-f]{16}$/.test(message.sid)||!Number.isInteger(message.rid)||message.rid<0||message.rid>0xffffffff)throw new Error('探测消息无效。');
+  const body=new Uint8Array(26),f=view(body);body[0]=message.v;body[1]=method;
+  body[2]=(response?1:0)|(message.fast?2:0);
+  f.setUint32(4,parseInt(message.sid.slice(0,8),16),true);f.setUint32(8,parseInt(message.sid.slice(8),16),true);
+  const p=message.params||{},data=message.data||{};
+  if(response) {
+    if(method===0){if(!Number.isInteger(data.maxFrequency)||data.maxFrequency<10000||data.maxFrequency>22000)throw new Error('频率能力无效。');f.setUint16(12,data.maxFrequency,true);}
+    if(method===2){if(!Number.isInteger(data.received)||data.received<0||data.received>8)throw new Error('测试结果无效。');body[12]=data.received;}
+  } else if(method===1) {
+    const spec=validateSpec(p.spec),direction=['both','upload','download'].indexOf(p.direction??'both');
+    if(![2,3,8].includes(p.count)||direction<0)throw new Error('测试包参数无效。');
+    f.setUint16(12,spec.low,true);f.setUint16(14,spec.high,true);body[16]=FFT_SIZES.indexOf(spec.fft);
+    body[17]=spec.cp;body[18]=spec.mode;body[19]=spec.fec;body[20]=p.count;body[21]=direction;
+    if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(22,p.id,true);
+  } else if(method===2) {
+    if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(12,p.id,true);
+  }
+  return buildPacket(TUNE_MAGIC,message.rid,0,1,body,SHORT_PACKET);
+}
+function parseTunePacket(packet) {
+  if(packet.length!==SHORT_PACKET)return null;const h=view(packet);
+  if(h.getUint32(0,true)!==TUNE_MAGIC||h.getUint32(SHORT_PACKET-4,true)!==crc32(packet.subarray(0,SHORT_PACKET-4))||
+    h.getUint16(8,true)!==0||h.getUint16(10,true)!==1||h.getUint16(12,true)!==26)return null;
+  const b=packet.subarray(HEADER),f=view(b),method=TUNE_METHODS[b[1]];
+  if(!b[0]||!method||(b[2]&~3)||b[3])return null;
+  const sid=[f.getUint32(4,true),f.getUint32(8,true)].map(n=>n.toString(16).padStart(8,'0')).join('');
+  const m={v:b[0],type:b[2]&1?'response':'request',sid,rid:h.getUint32(4,true),method,compact:true,fast:Boolean(b[2]&2)};
+  if(m.type==='response') {
+    m.ok=true;m.data=method==='TUNE_BEGIN'?{maxFrequency:f.getUint16(12,true)}:
+      method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:b[12]}:{closed:true};
+  } else {
+    m.params={};
+    if(method==='TUNE_PREPARE') {
+      try{m.params.spec=validateSpec({low:f.getUint16(12,true),high:f.getUint16(14,true),fft:FFT_SIZES[b[16]],cp:b[17],mode:b[18],fec:b[19]});}catch{return null;}
+      if(![2,3,8].includes(b[20])||b[21]>2)return null;
+      Object.assign(m.params,{count:b[20],direction:['both','upload','download'][b[21]],id:f.getUint32(22,true)});
+    } else if(method==='TUNE_DOWN')m.params.id=f.getUint32(12,true);
+  }
+  return m;
+}
 function rpcPackets(message,packetBytes=PACKET) {
   if(![RPC_PACKET,PACKET].includes(packetBytes))throw new Error('请求帧长度无效。');
   const bytes = new TextEncoder().encode(JSON.stringify(message));
@@ -1209,15 +1260,13 @@ function rpcSeconds(message) {
   const bytes=new TextEncoder().encode(JSON.stringify(message)).length;
   return Math.ceil(bytes/(RPC_PACKET-HEADER-4))*CONTACT_RPC.frame/RATE+0.95;
 }
-function probeSeconds(spec,count,direction='both') {
-  const sid='ffffffffffffffff',rid=0xffffffff,id=0xffffffff;
-  const request=(method,params)=>({v:PROTOCOL_VERSION,type:'request',sid,rid,method,params});
-  const response=data=>({v:PROTOCOL_VERSION,type:'response',sid,rid,ok:true,data});
-  return rpcSeconds(request('TUNE_PREPARE',{spec,count,id,direction}))+rpcSeconds(response({ready:true}))+
-    rpcSeconds(request('TUNE_DOWN',{id}))+rpcSeconds(response({sent:true,received:count}))+
-    (direction==='both'?2:1)*(0.8+count*customProfile(spec).frame/RATE);
+function probeSeconds(spec,count,direction='both',fast=true) {
+  return 2*closingSeconds(fast)+(direction==='both'?2:1)*
+    ((fast?TUNE_DATA_TIMING.lead:0.8)+count*customProfile(spec).frame/RATE);
 }
-function closingSeconds() { return 2*(CONTACT_RPC.frame/RATE+0.95); }
+function closingSeconds(fast=true) {
+  return 2*(CONTACT_SHORT.frame/RATE+(fast?TUNE_TIMING.lead+TUNE_TIMING.tail:0.95));
+}
 class TransferEstimate {
   constructor(total,spec,window=4,{simplex=false,now=()=>performance.now()}={}) {
     Object.assign(this,{total,spec,window,simplex,now});this.started=now();this.pausedAt=null;this.paused=0;
@@ -1429,7 +1478,7 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 8;
+const PROTOCOL_VERSION = 9;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -1574,13 +1623,17 @@ class SoundNode {
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
       started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
-  async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_RPC,signal); }
+  async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
     const rid=randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
       aborted(session.abort.signal);
+      if(session.op==='tune') {
+        if(attempt)session.fast=false;
+        Object.assign(message,{compact:true,fast:session.fast!==false});
+      }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
       // Avoid a transient unhandled rejection if cancellation arrives during audio playback.
@@ -1607,6 +1660,7 @@ class SoundNode {
   }
   receive(packet) {
     if (!this.running || !packet) return;
+    if(packet.rpc){this.message(packet.rpc).catch(error=>this.status(error.message));return;}
     if (packet.message) {
       const message=this.messages.accept(packet);
       if(message) this.message(message).catch(error=>this.status(error.message));
@@ -1697,6 +1751,7 @@ class SoundNode {
     }
     const result=await this.responses.get(key);
     await this.emit({v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
+      ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
       ...(result.error?{error:result.error}:{data:result.data})});
     if(result.after)result.after();
   }
@@ -1755,7 +1810,7 @@ class SoundNode {
       if(m.method==='TUNE_PREPARE') {
         if(s.probe?.sending)throw new Error('上一组测试尚未结束。');
         const probe=createProbe(m.params);this.transport.assertSpec?.(probe.spec);
-        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction),note:'仅当前测试组；后续候选由客户端决定'});
+        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction,m.fast!==false),note:'仅当前测试组；后续候选由客户端决定'});
         s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false};this.profiles(s);
         return {data:{ready:true}};
       }
@@ -1764,7 +1819,7 @@ class SoundNode {
       if(m.method==='TUNE_DOWN') {
         if(!probe.task) {
           probe.sending=true;
-          probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{}))
+          probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{},m.fast?TUNE_DATA_TIMING:undefined))
             .finally(()=>{probe.sending=false;});
         }
         await probe.task;this.estimate({kind:'probe',state:'本组播放结束，等待客户端下一步'});return {data:{sent:true,received:probe.seen.size}};
@@ -1861,7 +1916,7 @@ class SoundNode {
     const probe=createProbe({spec,count,id:randomId(),direction});this.transport.assertSpec?.(probe.spec);
     session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false};this.profiles(session);
     await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id,direction},session);
-    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
+    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{},session.fast!==false?TUNE_DATA_TIMING:undefined);
     const up=await this.call('TUNE_DOWN',{id:probe.id},session,3,
       timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_RPC,4));
     if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
@@ -1878,7 +1933,7 @@ class SoundNode {
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
       const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value));
       const result=await tuner.run(maximum,thorough);
-      this.estimate({kind:'probe',seconds:closingSeconds(),note:'等待协商结束确认'});
+      this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
       await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
@@ -1889,7 +1944,7 @@ class SoundNode {
     if(this.cancelling)return this.cancelling;
     const s=this.active;if(!s)return;
     this.release(s,reason);
-    const notice={sid:s.sid,abort:new AbortController()};
+    const notice={sid:s.sid,op:s.op,fast:s.fast,abort:new AbortController()};
     const job=this.role==='client'&&this.running ? this.call('ABORT',{},notice,1).catch(()=>{}) : Promise.resolve();
     this.cancelling=job;
     try{await job;}finally{if(this.cancelling===job)this.cancelling=null;}
@@ -1998,18 +2053,19 @@ class AudioTransport {
   }
   sendMessage(message,profile,signal) {
     return this.enqueue(async check=>{
-      const packets=rpcPackets(message,profile.packetBytes);
-      for(let i=0;i<packets.length;i++)await this.play(modulateFrame(packets[i],profile),check,i?0:0.7,i===packets.length-1?0.25:0);
+      const packets=profile.short?[tunePacket(message)]:rpcPackets(message,profile.packetBytes);
+      const timing=profile.short&&message.fast?TUNE_TIMING:{lead:0.7,tail:0.25};
+      for(let i=0;i<packets.length;i++)await this.play(modulateFrame(packets[i],profile),check,i?0:timing.lead,i===packets.length-1?timing.tail:0);
     },signal);
   }
   sendControl(frame,profile,signal) {
     return this.enqueue(check=>this.play(modulateFrame(controlPacket(frame),profile),check),signal);
   }
-  sendData(record,info,indexes,profile,signal,onPlayed) {
+  sendData(record,info,indexes,profile,signal,onPlayed,timing={lead:0.8,tail:0}) {
     return this.enqueue(async check=>{
       for(let i=0;i<indexes.length;i++) {
         check();const index=indexes[i],block=record.subarray(index*PAYLOAD,(index+1)*PAYLOAD);
-        await this.play(modulatePacket(block,info.id,index,info.count,profile),check,i?0:0.8,0);
+        await this.play(modulatePacket(block,info.id,index,info.count,profile),check,i?0:timing.lead,i===indexes.length-1?timing.tail:0);
         onPlayed();
       }
     },signal);
@@ -2047,7 +2103,7 @@ class SimplexNode {
     } catch(error){await this.stop();throw error;}
   }
   receive(packet) {
-    if(!this.active||!this.running||!packet||packet.control||packet.message)return;
+    if(!this.active||!this.running||!packet||packet.control||packet.message||packet.rpc)return;
     try {
       const result=this.assembler.accept(packet);if(!result)return;
       const s=this.active;

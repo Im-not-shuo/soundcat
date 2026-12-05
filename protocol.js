@@ -4,7 +4,7 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 8;
+const PROTOCOL_VERSION = 9;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -149,13 +149,17 @@ class SoundNode {
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
       started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
-  async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_RPC,signal); }
+  async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
     const rid=randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
       aborted(session.abort.signal);
+      if(session.op==='tune') {
+        if(attempt)session.fast=false;
+        Object.assign(message,{compact:true,fast:session.fast!==false});
+      }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
       // Avoid a transient unhandled rejection if cancellation arrives during audio playback.
@@ -182,6 +186,7 @@ class SoundNode {
   }
   receive(packet) {
     if (!this.running || !packet) return;
+    if(packet.rpc){this.message(packet.rpc).catch(error=>this.status(error.message));return;}
     if (packet.message) {
       const message=this.messages.accept(packet);
       if(message) this.message(message).catch(error=>this.status(error.message));
@@ -272,6 +277,7 @@ class SoundNode {
     }
     const result=await this.responses.get(key);
     await this.emit({v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
+      ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
       ...(result.error?{error:result.error}:{data:result.data})});
     if(result.after)result.after();
   }
@@ -330,7 +336,7 @@ class SoundNode {
       if(m.method==='TUNE_PREPARE') {
         if(s.probe?.sending)throw new Error('上一组测试尚未结束。');
         const probe=createProbe(m.params);this.transport.assertSpec?.(probe.spec);
-        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction),note:'仅当前测试组；后续候选由客户端决定'});
+        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction,m.fast!==false),note:'仅当前测试组；后续候选由客户端决定'});
         s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false};this.profiles(s);
         return {data:{ready:true}};
       }
@@ -339,7 +345,7 @@ class SoundNode {
       if(m.method==='TUNE_DOWN') {
         if(!probe.task) {
           probe.sending=true;
-          probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{}))
+          probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{},m.fast?TUNE_DATA_TIMING:undefined))
             .finally(()=>{probe.sending=false;});
         }
         await probe.task;this.estimate({kind:'probe',state:'本组播放结束，等待客户端下一步'});return {data:{sent:true,received:probe.seen.size}};
@@ -436,7 +442,7 @@ class SoundNode {
     const probe=createProbe({spec,count,id:randomId(),direction});this.transport.assertSpec?.(probe.spec);
     session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false};this.profiles(session);
     await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id,direction},session);
-    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
+    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{},session.fast!==false?TUNE_DATA_TIMING:undefined);
     const up=await this.call('TUNE_DOWN',{id:probe.id},session,3,
       timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_RPC,4));
     if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
@@ -453,7 +459,7 @@ class SoundNode {
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
       const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value));
       const result=await tuner.run(maximum,thorough);
-      this.estimate({kind:'probe',seconds:closingSeconds(),note:'等待协商结束确认'});
+      this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
       await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
@@ -464,7 +470,7 @@ class SoundNode {
     if(this.cancelling)return this.cancelling;
     const s=this.active;if(!s)return;
     this.release(s,reason);
-    const notice={sid:s.sid,abort:new AbortController()};
+    const notice={sid:s.sid,op:s.op,fast:s.fast,abort:new AbortController()};
     const job=this.role==='client'&&this.running ? this.call('ABORT',{},notice,1).catch(()=>{}) : Promise.resolve();
     this.cancelling=job;
     try{await job;}finally{if(this.cancelling===job)this.cancelling=null;}

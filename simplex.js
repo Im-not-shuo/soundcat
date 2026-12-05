@@ -18,7 +18,7 @@ class SimplexNode {
     } catch(error){await this.stop();throw error;}
   }
   receive(packet) {
-    if(!this.active||!this.running||!packet||packet.control||packet.message)return;
+    if(!this.active||!this.running||!packet||packet.control||packet.message||packet.rpc)return;
     try {
       const result=this.assembler.accept(packet);if(!result)return;
       const s=this.active;

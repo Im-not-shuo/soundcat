@@ -4,15 +4,13 @@ function rpcSeconds(message) {
   const bytes=new TextEncoder().encode(JSON.stringify(message)).length;
   return Math.ceil(bytes/(RPC_PACKET-HEADER-4))*CONTACT_RPC.frame/RATE+0.95;
 }
-function probeSeconds(spec,count,direction='both') {
-  const sid='ffffffffffffffff',rid=0xffffffff,id=0xffffffff;
-  const request=(method,params)=>({v:PROTOCOL_VERSION,type:'request',sid,rid,method,params});
-  const response=data=>({v:PROTOCOL_VERSION,type:'response',sid,rid,ok:true,data});
-  return rpcSeconds(request('TUNE_PREPARE',{spec,count,id,direction}))+rpcSeconds(response({ready:true}))+
-    rpcSeconds(request('TUNE_DOWN',{id}))+rpcSeconds(response({sent:true,received:count}))+
-    (direction==='both'?2:1)*(0.8+count*customProfile(spec).frame/RATE);
+function probeSeconds(spec,count,direction='both',fast=true) {
+  return 2*closingSeconds(fast)+(direction==='both'?2:1)*
+    ((fast?TUNE_DATA_TIMING.lead:0.8)+count*customProfile(spec).frame/RATE);
 }
-function closingSeconds() { return 2*(CONTACT_RPC.frame/RATE+0.95); }
+function closingSeconds(fast=true) {
+  return 2*(CONTACT_SHORT.frame/RATE+(fast?TUNE_TIMING.lead+TUNE_TIMING.tail:0.95));
+}
 class TransferEstimate {
   constructor(total,spec,window=4,{simplex=false,now=()=>performance.now()}={}) {
     Object.assign(this,{total,spec,window,simplex,now});this.started=now();this.pausedAt=null;this.paused=0;

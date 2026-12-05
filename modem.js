@@ -33,6 +33,10 @@ const CONFIG_SIGNATURE = 0xa400;
 const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
+const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT'];
+const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
+const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x33544353; // SCT3
 const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
@@ -752,6 +756,9 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
   const magic = fields.getUint32(0, true);
   const id = fields.getUint32(4, true);
   const known = profile.legacy && channel.differential ? getProfile(1, 1, 3, 3, 0) : profile;
+  if(magic===TUNE_MAGIC&&profile.custom&&profile.short) {
+    const rpc=parseTunePacket(packet);return rpc?{rpc}:null;
+  }
   if (magic === MESSAGE_MAGIC && profile.custom && !profile.short) {
     const index = fields.getUint16(8, true), count = fields.getUint16(10, true);
     const length = fields.getUint16(12, true);
@@ -1027,6 +1034,50 @@ function transferProfiles(spec, adaptive) {
     } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
   }
   return specs.map(s => customProfile(s));
+}
+function tunePacket(message) {
+  if(!message.compact||message.error||message.ok===false)return null;
+  const method=TUNE_METHODS.indexOf(message.method),response=message.type==='response';
+  if(method<0||(!response&&message.type!=='request')||!Number.isInteger(message.v)||message.v<1||message.v>255||
+    !/^[0-9a-f]{16}$/.test(message.sid)||!Number.isInteger(message.rid)||message.rid<0||message.rid>0xffffffff)throw new Error('探测消息无效。');
+  const body=new Uint8Array(26),f=view(body);body[0]=message.v;body[1]=method;
+  body[2]=(response?1:0)|(message.fast?2:0);
+  f.setUint32(4,parseInt(message.sid.slice(0,8),16),true);f.setUint32(8,parseInt(message.sid.slice(8),16),true);
+  const p=message.params||{},data=message.data||{};
+  if(response) {
+    if(method===0){if(!Number.isInteger(data.maxFrequency)||data.maxFrequency<10000||data.maxFrequency>22000)throw new Error('频率能力无效。');f.setUint16(12,data.maxFrequency,true);}
+    if(method===2){if(!Number.isInteger(data.received)||data.received<0||data.received>8)throw new Error('测试结果无效。');body[12]=data.received;}
+  } else if(method===1) {
+    const spec=validateSpec(p.spec),direction=['both','upload','download'].indexOf(p.direction??'both');
+    if(![2,3,8].includes(p.count)||direction<0)throw new Error('测试包参数无效。');
+    f.setUint16(12,spec.low,true);f.setUint16(14,spec.high,true);body[16]=FFT_SIZES.indexOf(spec.fft);
+    body[17]=spec.cp;body[18]=spec.mode;body[19]=spec.fec;body[20]=p.count;body[21]=direction;
+    if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(22,p.id,true);
+  } else if(method===2) {
+    if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(12,p.id,true);
+  }
+  return buildPacket(TUNE_MAGIC,message.rid,0,1,body,SHORT_PACKET);
+}
+function parseTunePacket(packet) {
+  if(packet.length!==SHORT_PACKET)return null;const h=view(packet);
+  if(h.getUint32(0,true)!==TUNE_MAGIC||h.getUint32(SHORT_PACKET-4,true)!==crc32(packet.subarray(0,SHORT_PACKET-4))||
+    h.getUint16(8,true)!==0||h.getUint16(10,true)!==1||h.getUint16(12,true)!==26)return null;
+  const b=packet.subarray(HEADER),f=view(b),method=TUNE_METHODS[b[1]];
+  if(!b[0]||!method||(b[2]&~3)||b[3])return null;
+  const sid=[f.getUint32(4,true),f.getUint32(8,true)].map(n=>n.toString(16).padStart(8,'0')).join('');
+  const m={v:b[0],type:b[2]&1?'response':'request',sid,rid:h.getUint32(4,true),method,compact:true,fast:Boolean(b[2]&2)};
+  if(m.type==='response') {
+    m.ok=true;m.data=method==='TUNE_BEGIN'?{maxFrequency:f.getUint16(12,true)}:
+      method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:b[12]}:{closed:true};
+  } else {
+    m.params={};
+    if(method==='TUNE_PREPARE') {
+      try{m.params.spec=validateSpec({low:f.getUint16(12,true),high:f.getUint16(14,true),fft:FFT_SIZES[b[16]],cp:b[17],mode:b[18],fec:b[19]});}catch{return null;}
+      if(![2,3,8].includes(b[20])||b[21]>2)return null;
+      Object.assign(m.params,{count:b[20],direction:['both','upload','download'][b[21]],id:f.getUint32(22,true)});
+    } else if(method==='TUNE_DOWN')m.params.id=f.getUint32(12,true);
+  }
+  return m;
 }
 function rpcPackets(message,packetBytes=PACKET) {
   if(![RPC_PACKET,PACKET].includes(packetBytes))throw new Error('请求帧长度无效。');

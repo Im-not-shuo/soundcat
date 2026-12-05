@@ -33,10 +33,11 @@ test('estimated countdown cannot announce success at zero or during stalled rece
  assert.doesNotMatch(estimateText({kind:'probe',seconds:NaN}),/NaN/);
  assert.equal(estimateText(null),'');
 });
-test('probe ETA accounts for RPC fragmentation, one-direction probing and full verification',()=>{
+test('probe ETA accounts for compact RPC, one-direction probing and guarded timing fallback',()=>{
  const api=setup(),fast={low:2000,high:22000,fft:512,cp:0,mode:6,fec:3};
  const group=api.probeSeconds(fast,8);
- assert.ok(group>10&&group<20);assert.ok(api.probeSeconds(fast,8,'download')<group);
+ assert.ok(group>5&&group<7);assert.ok(api.probeSeconds(fast,8,'download')<group);
+ assert.ok(api.probeSeconds(fast,8,'both',false)>group);
  const message={name:'声'.repeat(160)};
  assert.equal(api.rpcSeconds(message),api.rpcPackets(message,192).length*api.CONTACT_RPC.frame/48000+0.95);
 });
