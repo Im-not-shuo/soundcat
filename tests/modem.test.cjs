@@ -386,3 +386,39 @@ for(const axisBits of [5,6])test((2**(2*axisBits))+'-QAM has Gray-coded axes, un
   return true;
  })()`),true);
 });
+
+for(const cp of [4,5])test('short prefix '+cp+' decodes all FFT sizes and modes across streaming packet boundaries',()=>{
+ const a=app();
+ for(const fft of [512,1024,2048,4096])for(const mode of [0,2,4,5,6,7,8])for(const fec of [0,3]) {
+  const result=a.run(`(()=>{
+   const p=customProfile({low:2000,high:10000,fft:${fft},cp:${cp},mode:${mode},fec:${fec}});
+   const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255),wave=modulatePacket(block,123,0,1,p);
+   const samples=new Float32Array(wave.length+4096);samples.set(wave,1037);
+   const found=[],receiver=new Receiver(packet=>{found.push(packet);return false;},p);
+   for(let i=0;i<samples.length;i+=337)receiver.push(samples.subarray(i,i+337));
+   return {prefix:p.geometry.prefix,decoded:found.length===1&&found[0].id===123&&found[0].block.every((b,i)=>b===block[i])};
+  })()`);
+  assert.equal(result.prefix,fft/(cp===4?16:32));
+  assert.equal(result.decoded,true,`cp=${cp}, fft=${fft}, mode=${mode}, fec=${fec}`);
+ }
+});
+test('short prefix IDs round-trip through tuning frames without aliasing legacy profiles',()=>{
+ const a=app();
+ assert.deepEqual(Array.from(a.run('PREFIX_RATIOS')),[1/8,1/4,3/8,1/2,1/16,1/32]);
+ for(const cp of [4,5]) {
+  assert.throws(()=>a.run(`getProfile(1,1,${cp},0,0)`),/循环前缀/);
+  assert.equal(a.run(`(()=>{
+   const spec={low:2000,high:10000,fft:512,cp:${cp},mode:8,fec:3};
+   const packet=tunePacket({compact:true,v:12,type:'request',sid:'0123456789abcdef',rid:1,
+    method:'TUNE_PREPARE',params:{spec,count:3,id:1}});
+   const contact=customProfile({...spec,fft:2048,cp:3,mode:0,fec:0},true);
+   return demodulatePacket(modulateFrame(packet,contact),0,contact)?.rpc.params.spec.cp;
+  })()`),cp);
+ }
+ for(const cp of [-1,6,1.5])assert.throws(()=>a.run(`customProfile({low:2000,high:10000,fft:1024,cp:${cp},mode:2,fec:0})`));
+ assert.equal(a.run(`(()=>{
+  const spec={low:2000,high:10000,fft:1024,mode:2,fec:0};
+  return customProfile({...spec,cp:5}).frame<customProfile({...spec,cp:4}).frame&&
+   customProfile({...spec,cp:4}).frame<customProfile({...spec,cp:0}).frame;
+ })()`),true);
+});

@@ -99,7 +99,10 @@ function renderControls(){
   $('tuning-depth').disabled=active;
   $('transfer-direction').disabled=active||oneWay;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
-  $('cancel').disabled=!node?.active&&!simplex?.active;
+  const cancelling=Boolean(node?.active?.cancellation&&!node.active.cancellation.done);
+  $('cancel').disabled=cancelling||(!node?.active&&!simplex?.active);
+  $('cancel').textContent=cancelling?'正在确认取消…':'取消当前传输';
+  $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
@@ -186,6 +189,10 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
+$('force-stop').addEventListener('click',()=>action(async()=>{
+  const current=node;if(current)await current.stop(true);if(node===current)node=null;
+  log('已强制停止本机，未确认对端关闭。');
+}));
 $('transmission-mode').addEventListener('change',()=>action(async()=>{
   try{if(transmissionMode!=='simplex')directionSettings[settingsDirection]=options();else simplexSettings=options();}
   catch(error){$('transmission-mode').value=transmissionMode;throw error;}

@@ -4,10 +4,11 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 12;
+const PROTOCOL_VERSION = 13;
 // Survive client-node replacement on this page so a late close reply can still
 // recover a lost final acknowledgement. Refreshing the page clears this cache.
 const recentCloseAcks = new Map();
+const recentAbortAcks = new Map();
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -194,7 +195,7 @@ class SoundNode {
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
     this.answeringRequests=new Set();
-    this.clientClosing=null;
+    this.clientClosing=null;this.cancellations=new Map();
   }
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
@@ -219,7 +220,7 @@ class SoundNode {
     if (this.role!=='server' || this.active!==session) return;
     clearTimeout(this.lease);
     this.lease=0;
-    if(session.closing)return;
+    if(session.closing||session.cancellation)return;
     // Once START is accepted, only completion, cancellation or an explicit error
     // ends the transfer. Neither side may discard a session during an outage.
     if(session.started&&session.op!=='tune')return;
@@ -338,10 +339,11 @@ class SoundNode {
       s.result=await this.files.receive(s.info.name,result.content);
       await Promise.resolve(this.onReceived()).catch(()=>{});
     } else s.result=result;
-    s.status='complete'; if (s.abort.signal.aborted || this.active!==s) return;
+    if (s.abort.signal.aborted || this.active!==s) return;
+    s.status='complete';
     this.status(this.role==='server' ? '文件已校验，请保存到本机：'+s.result.received : '文件校验成功，正在确认完成。');
   }
-  fail(s,error) { s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
+  fail(s,error) { if(s.abort.signal.aborted||this.active!==s)return; s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
   async answerPoll(poll,s) {
     if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
     s.answering=true;
@@ -380,6 +382,8 @@ class SoundNode {
     if(!m || m.v!==PROTOCOL_VERSION || !/^[0-9a-f]{16}$/.test(m.sid) ||
       !Number.isInteger(m.rid) || m.rid<0 || m.rid>0xffffffff)return;
     const key=m.sid+':'+m.rid;
+    if(['ABORT','ABORT_FIN','ABORT_ACK'].includes(m.method)){await this.abortMessage(m);return;}
+    if(this.cancellations.has(m.sid))return;
     if(this.role==='client'&&m.type==='request'&&m.method==='CLOSE_FIN') {
       const c=this.clientClosing;
       if(c&&c.session.sid===m.sid&&c.rid===m.rid) {
@@ -414,6 +418,7 @@ class SoundNode {
       this.responses.set(key,this.handleRequest(m).catch(error=>({data:null,error:error.message})));
     }
     const result=await this.responses.get(key);
+    if(this.cancellations.has(m.sid))return;
     const reply={v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
       ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
       ...(result.error?{error:result.error}:{data:result.data})};
@@ -534,9 +539,6 @@ class SoundNode {
       }
       return {data:{closing:true}};
     }
-    if(m.method==='ABORT') {
-      return {data:{closed:true},after:()=>this.release(s,'会话结束，服务端恢复静默监听。')};
-    }
     throw new Error('不支持的请求。');
   }
   closeRetryDelay(fast) {return this.rpcTimeout??closeRetryMilliseconds(fast);}
@@ -600,6 +602,7 @@ class SoundNode {
   }
   release(s,text) {
     if(this.active!==s)return;
+    if(s.cancellation&&!s.cancellation.done)return;
     clearTimeout(s.closing?.timer);
     if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
@@ -703,19 +706,141 @@ class SoundNode {
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }
+  beginCancellation(sid,reason='对端已取消传输。') {
+    const existing=this.cancellations.get(sid);if(existing)return existing;
+    // Completed handshakes are retained briefly for duplicate requests. Active
+    // cancellations are never evicted while they are awaiting confirmation.
+    for(const [key,value] of this.cancellations)if(this.cancellations.size>=8&&value.done)this.cancellations.delete(key);
+    const s=this.active?.sid===sid?this.active:null;
+    const c={sid,session:s,reason,abort:new AbortController(),local:null,remote:null,done:false};
+    c.promise=new Promise(resolve=>{c.resolve=resolve;});this.cancellations.set(sid,c);
+    if(s) {
+      s.cancellation=c;s.status='cancelled';s.error='传输已取消。';
+      clearTimeout(this.lease);this.lease=0;clearTimeout(s.closing?.timer);
+      if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('传输已取消。'));}
+      s.abort.abort();this.transport.cancel();
+      if(this.pollWait?.session===s)this.pollWait.resolve(null);
+      for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
+      this.profiles();this.status(reason+' 数据发送已停止，正在进行取消四次挥手。');
+      this.estimate({kind:s.op==='tune'?'probe':'transfer',state:'正在确认取消，保持监听；链路恢复后继续握手'});
+    }
+    return c;
+  }
+  abortFrame(c,r,method,type='request') {
+    return {v:PROTOCOL_VERSION,type,method,sid:c.sid,rid:r.rid,compact:true,fast:r.fast,
+      ...(type==='response'?{ok:true,data:{closed:true}}:{params:{}})};
+  }
+  abortRetryDelay(r) {
+    // Jitter avoids repeated collisions when both half-duplex peers cancel at once.
+    return this.closeRetryDelay(r.fast)+(this.rpcTimeout===null?Math.floor(Math.random()*250):0);
+  }
+  abortStatus(c,text) {if(this.active===c.session&&!c.done)this.status(text);}
+  async sendAbortRequest(c) {
+    const r=c.local;if(c.done||c.abort.signal.aborted||r.sending||r.finSeen)return;
+    r.sending=true;clearTimeout(r.timer);
+    try {
+      this.abortStatus(c,'取消四次挥手 1/4：'+(r.attempts++?'重发':'发送')+'取消请求（ABORT），等待对端确认。');
+      if(r.attempts>1)r.fast=false;
+      await this.emit(this.abortFrame(c,r,'ABORT'),c.abort.signal);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally {
+      r.sending=false;
+      // Leave time for both the acknowledgement and FIN on half-duplex audio.
+      if(!c.done&&!c.abort.signal.aborted&&!r.finSeen)r.timer=setTimeout(()=>this.sendAbortRequest(c),2*this.abortRetryDelay(r));
+      this.finishCancellation(c);
+    }
+  }
+  async sendAbortFin(c,reply=false) {
+    const r=c.remote;if(c.abort.signal.aborted||r.sending)return;
+    r.sending=true;clearTimeout(r.timer);
+    try {
+      if(reply) {
+        this.abortStatus(c,'取消四次挥手 2/4：确认收到对端取消请求。');
+        await this.emit(this.abortFrame(c,r,'ABORT','response'),c.abort.signal);
+      }
+      aborted(c.abort.signal);
+      this.abortStatus(c,'取消四次挥手 3/4：发送取消关闭通知（ABORT_FIN），等待最终确认。');
+      r.finSent=true;
+      await this.emit(this.abortFrame(c,r,'ABORT_FIN'),c.abort.signal);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally {
+      r.sending=false;
+      if(r.ackReceived){r.finished=true;this.finishCancellation(c);}
+      else if(!c.done&&!c.abort.signal.aborted)r.timer=setTimeout(()=>{r.fast=false;this.sendAbortFin(c);},this.abortRetryDelay(r));
+    }
+  }
+  async sendAbortAck(c) {
+    const r=c.local;if(c.abort.signal.aborted||r.ackSending)return;
+    r.ackSending=true;clearTimeout(r.timer);
+    try {
+      const ack=this.abortFrame(c,r,'ABORT_ACK');
+      await this.emit(ack,c.abort.signal);aborted(c.abort.signal);
+      const key=this.role+':'+c.sid+':'+r.rid;
+      if(!recentAbortAcks.has(key)&&recentAbortAcks.size>=8)recentAbortAcks.delete(recentAbortAcks.keys().next().value);
+      recentAbortAcks.set(key,ack);
+      this.abortStatus(c,'取消四次挥手 4/4：已发送最终确认，短暂监听以处理重发。');
+      const linger=this.rpcTimeout===null?closeLingerMilliseconds(r.fast):3*this.rpcTimeout+2;
+      if(!c.done)r.timer=setTimeout(()=>{r.finished=true;this.finishCancellation(c);},linger);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally{r.ackSending=false;}
+  }
+  finishCancellation(c) {
+    if(c.done||c.abort.signal.aborted||(!c.local&&!c.remote))return;
+    if(c.local&&(!c.local.finished||c.local.sending||c.local.ackSending))return;
+    if(c.remote&&(!c.remote.finished||c.remote.sending))return;
+    c.done=true;
+    if(c.session&&this.active===c.session)this.release(c.session,'传输已取消，四次挥手完成。'+(this.role==='server'?'服务端恢复静默监听。':''));
+    c.session=null;
+    c.resolve();
+  }
+  async abortMessage(m) {
+    let c=this.cancellations.get(m.sid);
+    if(m.method==='ABORT'&&m.type==='request') {
+      // A missing/closed session still acknowledges cancellation, without
+      // touching a different active session (e.g. a late preparation request).
+      c=c||this.beginCancellation(m.sid);
+      if(c.remote&&c.remote.rid!==m.rid)return;
+      if(!c.remote)c.remote={rid:m.rid,fast:Boolean(m.fast),timer:0,sending:false,finSent:false,ackReceived:false,finished:false};
+      c.remote.fast=Boolean(m.fast);
+      await this.sendAbortFin(c,true);return;
+    }
+    if(m.method==='ABORT'&&m.type==='response') {
+      if(c?.local?.rid===m.rid&&m.ok)this.abortStatus(c,'取消四次挥手 2/4：对端已确认取消请求。');
+      return;
+    }
+    if(m.method==='ABORT_FIN'&&m.type==='request') {
+      if(c?.local?.rid===m.rid&&!c.abort.signal.aborted) {
+        const r=c.local;r.finSeen=true;r.fast=Boolean(m.fast);clearTimeout(r.timer);
+        if(!c.done)r.finished=false;
+        this.abortStatus(c,'取消四次挥手 3/4：已收到对端取消关闭通知。');
+        await this.sendAbortAck(c);
+      } else {
+        const ack=recentAbortAcks.get(this.role+':'+m.sid+':'+m.rid);
+        if(ack)await this.emit({...ack,fast:Boolean(m.fast)});
+      }
+      return;
+    }
+    if(m.method==='ABORT_ACK'&&m.type==='request'&&c?.remote?.rid===m.rid&&c.remote.finSent) {
+      const r=c.remote;r.ackReceived=true;clearTimeout(r.timer);
+      if(!r.sending){r.finished=true;this.finishCancellation(c);}
+    }
+  }
   async cancel(reason='传输已取消。') {
-    // The UI and the transfer's catch block can cancel concurrently. Both must
-    // wait for the same remote release handshake before closing the microphone.
-    if(this.cancelling)return this.cancelling;
     const s=this.active;if(!s)return;
-    this.release(s,reason);
-    const notice={sid:s.sid,op:s.op,fast:s.fast,abort:new AbortController()};
-    const job=this.role==='client'&&this.running ? this.call('ABORT',{},notice,1).catch(()=>{}) : Promise.resolve();
-    this.cancelling=job;
-    try{await job;}finally{if(this.cancelling===job)this.cancelling=null;}
+    if(s.cancellation)return s.cancellation.promise;
+    if(!this.running){this.release(s,reason);return;}
+    const c=this.beginCancellation(s.sid,reason);
+    c.local={rid:randomId(),fast:s.op==='tune'&&s.fast!==false,timer:0,sending:false,ackSending:false,finSeen:false,finished:false,attempts:0};
+    this.sendAbortRequest(c);
+    return c.promise;
   }
 
   async stop(quiet=false) {
+    for(const c of this.cancellations.values()){
+      c.abort.abort();clearTimeout(c.local?.timer);clearTimeout(c.remote?.timer);
+      if(!c.done){c.done=true;c.resolve();}
+    }
+    this.cancellations.clear();
     const s=this.active;if(s)this.release(s,'已停止。');
     clearTimeout(this.lease);this.running=false;await this.transport.stop();
     if(!quiet)this.status('已停止监听。');

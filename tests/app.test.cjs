@@ -91,3 +91,14 @@ test('receiver filter controls offer only manual and off without affecting simpl
  e.get('simplex-role').value='receive';await e.get('simplex-role').listeners.change();assert.equal(e.get('highpass-settings').hidden,false);
  assert.equal(e.get('highpass-mode').disabled,false);
 });
+
+test('cancellation UI retains listening while waiting and provides a separate force-stop action',async()=>{
+ const {elements:e,run}=setup(),node=await run('getNode()');
+ node.running=true;node.active={cancellation:{done:false}};run('renderControls()');
+ assert.equal(e.get('cancel').disabled,true);assert.match(e.get('cancel').textContent,/正在确认取消/);
+ assert.equal(e.get('force-stop').hidden,false);assert.equal(node.running,true);
+ let stopped=false;node.stop=async()=>{stopped=true;node.running=false;node.active=null;};
+ await e.get('force-stop').listeners.click();
+ assert.equal(stopped,true);assert.equal(run('node'),null);assert.equal(e.get('force-stop').hidden,true);
+ assert.match(e.get('status').textContent,/未确认对端关闭/);
+});

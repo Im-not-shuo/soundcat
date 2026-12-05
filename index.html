@@ -55,7 +55,7 @@
 <label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
-<label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
+<label>循环前缀<select id="cp"><option value="5">1/32</option><option value="4">1/16</option><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
@@ -87,7 +87,7 @@
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <p id="full-status-hint" class="hint" hidden>两端均选择全双工，并使用双向互不干扰的硬件。协商测试同时收发；列表、上传和下载边发数据边收逐包 ACK，超时仅补发未确认包。全双工不使用查询窗口；可随时取消。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
-<button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
+<button id="cancel" disabled>取消当前传输</button><button id="force-stop" hidden>强制停止（不等待对端）</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
 <footer>已解除 8 MiB 限制；文件需小于 4 GiB，实际可传大小取决于浏览器内存。接收完成后请及时保存并移除不再需要的文件。麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
 </main><script>
 // Source: modem.js
@@ -96,7 +96,8 @@
 const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
-const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
+// Append new prefixes so existing wire IDs keep their original meanings.
+const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2, 1 / 16, 1 / 32];
 // Keep wire IDs stable; removed modes 1 and 3 remain reserved.
 const MODES = ['bpsk', null, 'qpsk', null, '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
 const MODE_IDS = MODES.flatMap((name,id)=>name?[id]:[]);
@@ -128,7 +129,7 @@ const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
 const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
-const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT'];
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT','ABORT_FIN','ABORT_ACK'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
@@ -165,6 +166,8 @@ function getProfile(band, size, cp, mode, fec) {
   // The legacy configuration word has only two mode bits. QAM is negotiated
   // explicitly via custom profiles and must never alias a legacy profile ID.
   if(![0,2].includes(mode))throw new Error('旧版帧仅支持 BPSK 或 QPSK，请使用有效调制参数。');
+  // The legacy configuration word has only two prefix bits.
+  if(!Number.isInteger(cp)||cp<0||cp>3)throw new Error('旧版帧不支持此循环前缀，请使用自定义参数。');
   const geometryId = (((band << 2) | size) << 2) | cp;
   const id = (((geometryId << 2) | mode) << 2) | fec;
   if (profiles.has(id)) return profiles.get(id);
@@ -1055,7 +1058,7 @@ function validateSpec(value) {
   if (!value || typeof value !== 'object') throw new Error('调制参数缺失。');
   const {low, high, fft, cp, mode, fec} = value;
   if (![low, high, fft, cp, mode, fec].every(Number.isInteger) || low < 100 ||
-      high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp > 3 ||
+      high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp >= PREFIX_RATIOS.length ||
       !MODE_IDS.includes(mode) || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
   const bins = Math.floor(high * fft / RATE) - Math.ceil(low * fft / RATE) + 1;
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
@@ -1418,10 +1421,7 @@ class AutoNegotiator {
     // A short ordered rate ladder gives a useful result without separately
     // searching every FFT/prefix/FEC combination. Detailed mode remains available.
     const choices=[
-      {low:2000,high:maxFrequency,fft:512,cp:0,mode:8,fec:3},
-      {low:2000,high:maxFrequency,fft:512,cp:0,mode:7,fec:3},
-      {low:2000,high:maxFrequency,fft:512,cp:0,mode:6,fec:3},
-      {low:2000,high:maxFrequency,fft:512,cp:0,mode:5,fec:3},
+      ...[8,7,6,5].flatMap(mode=>[5,4,0].map(cp=>({low:2000,high:maxFrequency,fft:512,cp,mode,fec:3}))),
       {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:1,mode:5,fec:1},
       {low:2000,high:maxFrequency,fft:2048,cp:3,mode:5,fec:0},
       {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:2,mode:4,fec:0},
@@ -1454,7 +1454,7 @@ class AutoNegotiator {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const finalistLimit=QAM_LEVELS.size;
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
-    const refinements=2*(MODE_IDS.length+FFT_SIZES.length+4+4);
+    const refinements=2*(MODE_IDS.length+FFT_SIZES.length+PREFIX_RATIOS.length+4);
     // Later candidates depend on measured bands; budget their remaining count
     // using the current frame duration, then revise at each search phase.
     this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+refinements;
@@ -1481,7 +1481,7 @@ class AutoNegotiator {
     for(const direction of ['upload','download']) {
       const seed=seeds[direction];
       let best=seed;
-      for(const [field,values] of [['mode',MODE_IDS],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
+      for(const [field,values] of [['mode',MODE_IDS],['fft',FFT_SIZES],['cp',PREFIX_RATIOS.map((_,i)=>i)],['fec',[0,1,2,3]]]) {
         const origin=best.spec;
         for(const value of values) {
           const spec={...origin,[field]:value};
@@ -1529,10 +1529,11 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 12;
+const PROTOCOL_VERSION = 13;
 // Survive client-node replacement on this page so a late close reply can still
 // recover a lost final acknowledgement. Refreshing the page clears this cache.
 const recentCloseAcks = new Map();
+const recentAbortAcks = new Map();
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -1719,7 +1720,7 @@ class SoundNode {
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
     this.answeringRequests=new Set();
-    this.clientClosing=null;
+    this.clientClosing=null;this.cancellations=new Map();
   }
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
@@ -1744,7 +1745,7 @@ class SoundNode {
     if (this.role!=='server' || this.active!==session) return;
     clearTimeout(this.lease);
     this.lease=0;
-    if(session.closing)return;
+    if(session.closing||session.cancellation)return;
     // Once START is accepted, only completion, cancellation or an explicit error
     // ends the transfer. Neither side may discard a session during an outage.
     if(session.started&&session.op!=='tune')return;
@@ -1863,10 +1864,11 @@ class SoundNode {
       s.result=await this.files.receive(s.info.name,result.content);
       await Promise.resolve(this.onReceived()).catch(()=>{});
     } else s.result=result;
-    s.status='complete'; if (s.abort.signal.aborted || this.active!==s) return;
+    if (s.abort.signal.aborted || this.active!==s) return;
+    s.status='complete';
     this.status(this.role==='server' ? '文件已校验，请保存到本机：'+s.result.received : '文件校验成功，正在确认完成。');
   }
-  fail(s,error) { s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
+  fail(s,error) { if(s.abort.signal.aborted||this.active!==s)return; s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
   async answerPoll(poll,s) {
     if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
     s.answering=true;
@@ -1905,6 +1907,8 @@ class SoundNode {
     if(!m || m.v!==PROTOCOL_VERSION || !/^[0-9a-f]{16}$/.test(m.sid) ||
       !Number.isInteger(m.rid) || m.rid<0 || m.rid>0xffffffff)return;
     const key=m.sid+':'+m.rid;
+    if(['ABORT','ABORT_FIN','ABORT_ACK'].includes(m.method)){await this.abortMessage(m);return;}
+    if(this.cancellations.has(m.sid))return;
     if(this.role==='client'&&m.type==='request'&&m.method==='CLOSE_FIN') {
       const c=this.clientClosing;
       if(c&&c.session.sid===m.sid&&c.rid===m.rid) {
@@ -1939,6 +1943,7 @@ class SoundNode {
       this.responses.set(key,this.handleRequest(m).catch(error=>({data:null,error:error.message})));
     }
     const result=await this.responses.get(key);
+    if(this.cancellations.has(m.sid))return;
     const reply={v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
       ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
       ...(result.error?{error:result.error}:{data:result.data})};
@@ -2059,9 +2064,6 @@ class SoundNode {
       }
       return {data:{closing:true}};
     }
-    if(m.method==='ABORT') {
-      return {data:{closed:true},after:()=>this.release(s,'会话结束，服务端恢复静默监听。')};
-    }
     throw new Error('不支持的请求。');
   }
   closeRetryDelay(fast) {return this.rpcTimeout??closeRetryMilliseconds(fast);}
@@ -2125,6 +2127,7 @@ class SoundNode {
   }
   release(s,text) {
     if(this.active!==s)return;
+    if(s.cancellation&&!s.cancellation.done)return;
     clearTimeout(s.closing?.timer);
     if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
@@ -2228,19 +2231,141 @@ class SoundNode {
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }
+  beginCancellation(sid,reason='对端已取消传输。') {
+    const existing=this.cancellations.get(sid);if(existing)return existing;
+    // Completed handshakes are retained briefly for duplicate requests. Active
+    // cancellations are never evicted while they are awaiting confirmation.
+    for(const [key,value] of this.cancellations)if(this.cancellations.size>=8&&value.done)this.cancellations.delete(key);
+    const s=this.active?.sid===sid?this.active:null;
+    const c={sid,session:s,reason,abort:new AbortController(),local:null,remote:null,done:false};
+    c.promise=new Promise(resolve=>{c.resolve=resolve;});this.cancellations.set(sid,c);
+    if(s) {
+      s.cancellation=c;s.status='cancelled';s.error='传输已取消。';
+      clearTimeout(this.lease);this.lease=0;clearTimeout(s.closing?.timer);
+      if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('传输已取消。'));}
+      s.abort.abort();this.transport.cancel();
+      if(this.pollWait?.session===s)this.pollWait.resolve(null);
+      for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
+      this.profiles();this.status(reason+' 数据发送已停止，正在进行取消四次挥手。');
+      this.estimate({kind:s.op==='tune'?'probe':'transfer',state:'正在确认取消，保持监听；链路恢复后继续握手'});
+    }
+    return c;
+  }
+  abortFrame(c,r,method,type='request') {
+    return {v:PROTOCOL_VERSION,type,method,sid:c.sid,rid:r.rid,compact:true,fast:r.fast,
+      ...(type==='response'?{ok:true,data:{closed:true}}:{params:{}})};
+  }
+  abortRetryDelay(r) {
+    // Jitter avoids repeated collisions when both half-duplex peers cancel at once.
+    return this.closeRetryDelay(r.fast)+(this.rpcTimeout===null?Math.floor(Math.random()*250):0);
+  }
+  abortStatus(c,text) {if(this.active===c.session&&!c.done)this.status(text);}
+  async sendAbortRequest(c) {
+    const r=c.local;if(c.done||c.abort.signal.aborted||r.sending||r.finSeen)return;
+    r.sending=true;clearTimeout(r.timer);
+    try {
+      this.abortStatus(c,'取消四次挥手 1/4：'+(r.attempts++?'重发':'发送')+'取消请求（ABORT），等待对端确认。');
+      if(r.attempts>1)r.fast=false;
+      await this.emit(this.abortFrame(c,r,'ABORT'),c.abort.signal);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally {
+      r.sending=false;
+      // Leave time for both the acknowledgement and FIN on half-duplex audio.
+      if(!c.done&&!c.abort.signal.aborted&&!r.finSeen)r.timer=setTimeout(()=>this.sendAbortRequest(c),2*this.abortRetryDelay(r));
+      this.finishCancellation(c);
+    }
+  }
+  async sendAbortFin(c,reply=false) {
+    const r=c.remote;if(c.abort.signal.aborted||r.sending)return;
+    r.sending=true;clearTimeout(r.timer);
+    try {
+      if(reply) {
+        this.abortStatus(c,'取消四次挥手 2/4：确认收到对端取消请求。');
+        await this.emit(this.abortFrame(c,r,'ABORT','response'),c.abort.signal);
+      }
+      aborted(c.abort.signal);
+      this.abortStatus(c,'取消四次挥手 3/4：发送取消关闭通知（ABORT_FIN），等待最终确认。');
+      r.finSent=true;
+      await this.emit(this.abortFrame(c,r,'ABORT_FIN'),c.abort.signal);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally {
+      r.sending=false;
+      if(r.ackReceived){r.finished=true;this.finishCancellation(c);}
+      else if(!c.done&&!c.abort.signal.aborted)r.timer=setTimeout(()=>{r.fast=false;this.sendAbortFin(c);},this.abortRetryDelay(r));
+    }
+  }
+  async sendAbortAck(c) {
+    const r=c.local;if(c.abort.signal.aborted||r.ackSending)return;
+    r.ackSending=true;clearTimeout(r.timer);
+    try {
+      const ack=this.abortFrame(c,r,'ABORT_ACK');
+      await this.emit(ack,c.abort.signal);aborted(c.abort.signal);
+      const key=this.role+':'+c.sid+':'+r.rid;
+      if(!recentAbortAcks.has(key)&&recentAbortAcks.size>=8)recentAbortAcks.delete(recentAbortAcks.keys().next().value);
+      recentAbortAcks.set(key,ack);
+      this.abortStatus(c,'取消四次挥手 4/4：已发送最终确认，短暂监听以处理重发。');
+      const linger=this.rpcTimeout===null?closeLingerMilliseconds(r.fast):3*this.rpcTimeout+2;
+      if(!c.done)r.timer=setTimeout(()=>{r.finished=true;this.finishCancellation(c);},linger);
+    } catch(error){if(!c.abort.signal.aborted)this.abortStatus(c,error.message);}
+    finally{r.ackSending=false;}
+  }
+  finishCancellation(c) {
+    if(c.done||c.abort.signal.aborted||(!c.local&&!c.remote))return;
+    if(c.local&&(!c.local.finished||c.local.sending||c.local.ackSending))return;
+    if(c.remote&&(!c.remote.finished||c.remote.sending))return;
+    c.done=true;
+    if(c.session&&this.active===c.session)this.release(c.session,'传输已取消，四次挥手完成。'+(this.role==='server'?'服务端恢复静默监听。':''));
+    c.session=null;
+    c.resolve();
+  }
+  async abortMessage(m) {
+    let c=this.cancellations.get(m.sid);
+    if(m.method==='ABORT'&&m.type==='request') {
+      // A missing/closed session still acknowledges cancellation, without
+      // touching a different active session (e.g. a late preparation request).
+      c=c||this.beginCancellation(m.sid);
+      if(c.remote&&c.remote.rid!==m.rid)return;
+      if(!c.remote)c.remote={rid:m.rid,fast:Boolean(m.fast),timer:0,sending:false,finSent:false,ackReceived:false,finished:false};
+      c.remote.fast=Boolean(m.fast);
+      await this.sendAbortFin(c,true);return;
+    }
+    if(m.method==='ABORT'&&m.type==='response') {
+      if(c?.local?.rid===m.rid&&m.ok)this.abortStatus(c,'取消四次挥手 2/4：对端已确认取消请求。');
+      return;
+    }
+    if(m.method==='ABORT_FIN'&&m.type==='request') {
+      if(c?.local?.rid===m.rid&&!c.abort.signal.aborted) {
+        const r=c.local;r.finSeen=true;r.fast=Boolean(m.fast);clearTimeout(r.timer);
+        if(!c.done)r.finished=false;
+        this.abortStatus(c,'取消四次挥手 3/4：已收到对端取消关闭通知。');
+        await this.sendAbortAck(c);
+      } else {
+        const ack=recentAbortAcks.get(this.role+':'+m.sid+':'+m.rid);
+        if(ack)await this.emit({...ack,fast:Boolean(m.fast)});
+      }
+      return;
+    }
+    if(m.method==='ABORT_ACK'&&m.type==='request'&&c?.remote?.rid===m.rid&&c.remote.finSent) {
+      const r=c.remote;r.ackReceived=true;clearTimeout(r.timer);
+      if(!r.sending){r.finished=true;this.finishCancellation(c);}
+    }
+  }
   async cancel(reason='传输已取消。') {
-    // The UI and the transfer's catch block can cancel concurrently. Both must
-    // wait for the same remote release handshake before closing the microphone.
-    if(this.cancelling)return this.cancelling;
     const s=this.active;if(!s)return;
-    this.release(s,reason);
-    const notice={sid:s.sid,op:s.op,fast:s.fast,abort:new AbortController()};
-    const job=this.role==='client'&&this.running ? this.call('ABORT',{},notice,1).catch(()=>{}) : Promise.resolve();
-    this.cancelling=job;
-    try{await job;}finally{if(this.cancelling===job)this.cancelling=null;}
+    if(s.cancellation)return s.cancellation.promise;
+    if(!this.running){this.release(s,reason);return;}
+    const c=this.beginCancellation(s.sid,reason);
+    c.local={rid:randomId(),fast:s.op==='tune'&&s.fast!==false,timer:0,sending:false,ackSending:false,finSeen:false,finished:false,attempts:0};
+    this.sendAbortRequest(c);
+    return c.promise;
   }
 
   async stop(quiet=false) {
+    for(const c of this.cancellations.values()){
+      c.abort.abort();clearTimeout(c.local?.timer);clearTimeout(c.remote?.timer);
+      if(!c.done){c.done=true;c.resolve();}
+    }
+    this.cancellations.clear();
     const s=this.active;if(s)this.release(s,'已停止。');
     clearTimeout(this.lease);this.running=false;await this.transport.stop();
     if(!quiet)this.status('已停止监听。');
@@ -2771,7 +2896,10 @@ function renderControls(){
   $('tuning-depth').disabled=active;
   $('transfer-direction').disabled=active||oneWay;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
-  $('cancel').disabled=!node?.active&&!simplex?.active;
+  const cancelling=Boolean(node?.active?.cancellation&&!node.active.cancellation.done);
+  $('cancel').disabled=cancelling||(!node?.active&&!simplex?.active);
+  $('cancel').textContent=cancelling?'正在确认取消…':'取消当前传输';
+  $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
@@ -2858,6 +2986,10 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
+$('force-stop').addEventListener('click',()=>action(async()=>{
+  const current=node;if(current)await current.stop(true);if(node===current)node=null;
+  log('已强制停止本机，未确认对端关闭。');
+}));
 $('transmission-mode').addEventListener('change',()=>action(async()=>{
   try{if(transmissionMode!=='simplex')directionSettings[settingsDirection]=options();else simplexSettings=options();}
   catch(error){$('transmission-mode').value=transmissionMode;throw error;}

@@ -152,7 +152,7 @@ test('server cancellation stops repeated download queries without sending the ne
  await server.cancel();await task;
  assert.equal(server.active,null);assert.equal(server.pollWait,null);
  assert.equal(b.log.some(x=>x.kind==='data'&&x.index>=64),false);
- await client.cancel();await result;
+ await result;assert.equal(client.active,null);
 });
 test('slow final acceptance waits for verified completion without duplicate uploads',async t=>{
  const {client,files,a}=await pair(t);const receive=files.receive.bind(files);
@@ -223,10 +223,10 @@ test('real file selection exposes only explicitly selected files and rejects rem
 });
 test('detailed tuning selects a bidirectionally working profile within both device limits',async t=>{
  const {client,server,files,a,b}=await pair(t,{maxFrequency:21000},
-   {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||p.spec.cp<2||p.spec.fec>1});
+   {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||![2,3].includes(p.spec.cp)||p.spec.fec>1});
  const result=await client.negotiate({thorough:true});
  assert.equal(result.maxFrequency,18000);assert.ok(result.download.options.spec.high<=12000);
- assert.ok(result.download.options.spec.cp>=2);assert.ok(result.download.options.spec.fec<=1);
+ assert.ok([2,3].includes(result.download.options.spec.cp));assert.ok(result.download.options.spec.fec<=1);
  assert.equal(result.upload.received,8);assert.equal(result.download.received,8);assert.ok(result.tested>8);
  const probed=[...a.log,...b.log].filter(x=>x.kind==='data').map(x=>x.profile.mode);
  assert.ok(probed.length>0);assert.ok(probed.every(mode=>[0,2,4,5,6,7,8].includes(mode)));
@@ -404,7 +404,7 @@ test('quick tuning falls back to a verified robust candidate after fast profiles
  const tuner=new api.AutoNegotiator(async(spec,count)=>{calls.push({spec,count});return {up:count,down:count===8&&spec.mode>=4?0:count,count};},()=>{},new AbortController().signal);
  const result=await tuner.run(22000);
  assert.ok(result.download.options.spec.mode<4);assert.equal(result.download.count,8);assert.equal(result.download.received,8);
- assert.ok(calls.length<=21);
+ assert.ok(calls.length<=35);
 });
 test('quick tuning recovers using narrow BPSK when all initial bands fail',async()=>{
  const {api}=environment();
@@ -850,4 +850,158 @@ for(const duplex of ['half','full'])for(const thorough of [false,true])test(dupl
  }
  assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
  assert.equal(client.active,null);assert.equal(server.active,null);
+});
+
+for(const thorough of [false,true])for(const shortest of [5,4,0])test((thorough?'detailed':'quick')+' negotiation selects verified prefix '+shortest+' when shorter prefixes fail',async()=>{
+ const {api}=environment(),seen=new Set(),ratios=[1/8,1/4,3/8,1/2,1/16,1/32];
+ const tuner=new api.AutoNegotiator(async(spec,count)=>{
+  seen.add(spec.cp);
+  // Detailed search rejects short prefixes during screening; quick search also
+  // exercises the case where screening passes but final verification fails.
+  const received=(thorough||count===8)&&ratios[spec.cp]<ratios[shortest]?0:count;
+  return {up:received,down:received,count};
+ },()=>{},new AbortController().signal);
+ const result=await tuner.run(22000,thorough);
+ for(const direction of ['upload','download']) {
+  assert.equal(result[direction].options.spec.cp,shortest);
+  assert.equal(result[direction].received,8);
+ }
+ assert.ok(seen.has(5));if(shortest!==5)assert.ok(seen.has(4));
+});
+for(const duplex of ['half','full'])for(const cp of [4,5])test(duplex+' uploads and downloads using short prefix '+cp+' through waveforms',async t=>{
+ const {client,files,a,b}=await pair(t,{duplex,wave:true},{duplex,wave:true});
+ const settings={...options,duplex,adaptive:false,spec:{...options.spec,fft:512,mode:8,cp}},bytes=Uint8Array.from({length:1200},(_,i)=>i%251);
+ await client.transact('put',settings,file('prefix.bin',bytes));assert.deepEqual(files.uploads.get('prefix.bin'),bytes);
+ files.files.set('prefix.bin',bytes);
+ const result=await client.transact('get',settings,'prefix.bin');assert.deepEqual(Uint8Array.from(result.content),bytes);
+ for(const transport of [a,b])assert.ok(transport.log.filter(x=>x.kind==='data').every(x=>x.profile.spec.cp===cp));
+});
+for(const cp of [4,5])test('simplex sends short prefix '+cp+' through waveforms with no feedback',async t=>{
+ const {sender,receiver,received,b}=await simplexPair(t,{wave:true});
+ const spec={...options.spec,fft:512,mode:8,cp};await receiver.stop();await receiver.listen(spec);
+ const bytes=Uint8Array.from({length:1200},(_,i)=>i%251);await sender.send(file('prefix.bin',bytes),spec);
+ assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);assert.equal(b.log.length,0);
+});
+
+async function cancellingTransfer(t,duplex='half',op='put',wave=false){
+ const p=await pair(t,{duplex,wave},{duplex,wave});
+ let ready;const started=new Promise(resolve=>{ready=resolve;});
+ const transport=op==='get'?p.b:p.a;
+ transport.sendData=async(_record,_info,_indexes,_profile,signal)=>{
+  assert.equal(signal.aborted,false);ready();
+  await new Promise((_resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('传输已取消。')),{once:true}));
+ };
+ p.files.files.set('cancel.bin',new Uint8Array(1200));
+ const task=op==='tune'?p.client.negotiate():p.client.transact(op,options,op==='get'?'cancel.bin':file('cancel.bin',new Uint8Array(1200)));
+ const rejected=assert.rejects(task,/取消/);await started;
+ return {...p,rejected};
+}
+for(const duplex of ['half','full'])for(const side of ['client','server'])for(const op of ['put','get','tune'])test(duplex+' '+side+' cancels '+op+' with four ordered messages and no successful completion',async t=>{
+ const {client,server,files,a,b,rejected}=await cancellingTransfer(t,duplex,op);
+ const initiator=side==='client'?client:server,responder=side==='client'?server:client,order=[];
+ const localSession=initiator.active,remoteSession=responder.active;
+ for(const [transport,role] of [[a,'client'],[b,'server']]){
+  const send=transport.sendMessage.bind(transport);
+  transport.sendMessage=async(m,...args)=>{
+   if(['ABORT','ABORT_FIN','ABORT_ACK'].includes(m.method)){
+    order.push([role,m.method,m.type]);
+    assert.ok(initiator.active);assert.ok(responder.active,'peer released before final cancellation ACK');
+    if(m.method==='ABORT_ACK')assert.equal(remoteSession.abort.signal.aborted,true);
+   }
+   return send(m,...args);
+  };
+ }
+ await initiator.cancel();await rejected;
+ const peer=side==='client'?'server':'client';
+ assert.deepEqual(order,[[side,'ABORT','request'],[peer,'ABORT','response'],[peer,'ABORT_FIN','request'],[side,'ABORT_ACK','request']]);
+ assert.equal(localSession.status,'cancelled');assert.equal(remoteSession.status,'cancelled');
+ assert.equal(client.active,null);assert.equal(server.active,null);assert.equal(files.writes,0);
+ assert.equal(client.pending.size,0);assert.equal(server.pending.size,0);
+});
+for(const duplex of ['half','full'])for(const side of ['client','server'])for(const step of [1,2,3,4])test(duplex+' '+side+' cancellation recovers lost handshake step '+step,async t=>{
+ const {client,server,a,b,rejected}=await cancellingTransfer(t,duplex);
+ const initiator=side==='client'?client:server,origin=side==='client'?a:b,peer=side==='client'?b:a;
+ let lost=0;
+ (step===1||step===4?origin:peer).options.dropMessage=m=>{
+  const match=step===1?m.method==='ABORT'&&m.type==='request':step===2?m.method==='ABORT'&&m.type==='response':step===3?m.method==='ABORT_FIN':m.method==='ABORT_ACK';
+  if(!match)return false;
+  return lost++<(step===2?1:5);
+ };
+ await initiator.cancel();await rejected;
+ assert.ok(lost>0);assert.equal(client.active,null);assert.equal(server.active,null);
+ const requests=origin.log.filter(x=>x.message?.method==='ABORT');
+ assert.equal(new Set(requests.map(x=>x.message.rid)).size,1);
+ const before=a.log.length+b.log.length;await new Promise(resolve=>setTimeout(resolve,45));
+ assert.equal(a.log.length+b.log.length,before,'cancellation retry timers leaked');
+});
+for(const side of ['client','server'])test(side+' cancellation rejects premature and mismatched final acknowledgements',async t=>{
+ const {client,server,a,b,rejected}=await cancellingTransfer(t);
+ const initiator=side==='client'?client:server,responder=side==='client'?server:client,peer=side==='client'?b:a,origin=side==='client'?a:b;
+ const send=peer.sendMessage.bind(peer);let premature=false,mismatch=false;
+ peer.sendMessage=async(m,...args)=>{
+  if(m.method==='ABORT'&&m.type==='response'){
+   await responder.message({...m,type:'request',method:'ABORT_ACK'});premature=true;
+   assert.equal(responder.active.cancellation.done,false);
+  }
+  return send(m,...args);
+ };
+ origin.options.dropMessage=m=>{
+  if(m.method==='ABORT_ACK'&&!mismatch){
+   mismatch=true;responder.message({...m,rid:(m.rid+1)>>>0});responder.message({...m,sid:'1111111111111111'});
+   assert.equal(responder.active.cancellation.done,false);return true;
+  }return false;
+ };
+ await initiator.cancel();await rejected;assert.ok(premature&&mismatch);assert.equal(responder.active,null);
+});
+for(const duplex of ['half','full'])test(duplex+' simultaneous cancellation completes both handshakes without deadlock',async t=>{
+ const {client,server,a,b,rejected}=await cancellingTransfer(t,duplex);let sent=0,release;
+ const barrier=new Promise(resolve=>{release=resolve;});
+ for(const transport of [a,b]){
+  const send=transport.sendMessage.bind(transport);
+  transport.sendMessage=async(m,...args)=>{
+   if(m.method==='ABORT'&&m.type==='request'){if(++sent===2)release();await barrier;}
+   return send(m,...args);
+  };
+ }
+ await Promise.all([client.cancel(),server.cancel()]);await rejected;
+ for(const transport of [a,b])for(const method of ['ABORT_FIN','ABORT_ACK'])assert.ok(transport.log.some(x=>x.message?.method===method));
+ assert.equal(client.active,null);assert.equal(server.active,null);
+});
+test('repeated cancel joins the same handshake and force stop clears an unresponsive peer wait',async t=>{
+ const {client,server,a,b,rejected}=await cancellingTransfer(t);let ready;
+ const waiting=new Promise(resolve=>{ready=resolve;});let missed=0;const statuses=[];
+ client.onStatus=s=>statuses.push(s);b.options.dropMessage=m=>{
+  if(m.method==='ABORT_FIN'){if(++missed===4)ready();return true;}return false;
+ };
+ const first=client.cancel(),second=client.cancel();await waiting;
+ assert.equal(client.active.status,'cancelled');assert.equal(server.active.status,'cancelled');
+ assert.equal(new Set(a.log.filter(x=>x.message?.method==='ABORT').map(x=>x.message.rid)).size,1);
+ await client.stop();await server.stop();await Promise.all([first,second,rejected]);
+ assert.equal(statuses.some(s=>s.includes('四次挥手完成')),false);
+ const before=a.log.length+b.log.length;await new Promise(resolve=>setTimeout(resolve,45));assert.equal(a.log.length+b.log.length,before);
+});
+for(const side of ['client','server'])test(side+' cancellation handshake survives actual waveform encoding',async t=>{
+ const {client,server,rejected}=await cancellingTransfer(t,'full','put',true);
+ await (side==='client'?client:server).cancel();await rejected;
+ assert.equal(client.active,null);assert.equal(server.active,null);
+});
+for(const side of ['client','server'])test('late cancellation FIN is answered by a replacement '+side+' without disturbing its new session',async t=>{
+ const {api,client,server,a,b,rejected}=await cancellingTransfer(t);
+ const initiator=side==='client'?client:server,transport=side==='client'?a:b,peer=side==='client'?b:a;
+ await initiator.cancel();await rejected;
+ const fin=peer.log.find(x=>x.message?.method==='ABORT_FIN').message;await initiator.stop();
+ const replacement=new api.SoundNode({role:side,transport,rpcTimeout:10,retryDelay:1});t.after(()=>replacement.stop());await replacement.start();
+ const fresh=replacement.newSession('aaaabbbbccccdddd',options);replacement.active=fresh;
+ const before=transport.log.filter(x=>x.message?.method==='ABORT_ACK').length;
+ await replacement.message(fin);
+ assert.equal(transport.log.filter(x=>x.message?.method==='ABORT_ACK').length,before+1);
+ assert.equal(replacement.active,fresh);assert.equal(fresh.abort.signal.aborted,false);
+});
+test('late file acceptance cannot turn a cancelled session back into successful completion',async t=>{
+ const {client,server,files}=await pair(t);let ready,release;
+ const started=new Promise(resolve=>{ready=resolve;}),gate=new Promise(resolve=>{release=resolve;});
+ files.receive=async()=>{ready();await gate;return {received:'slow.bin'};};
+ const rejected=assert.rejects(client.transact('put',options,file('slow.bin',Uint8Array.of(1))),/取消/);
+ await started;const s=server.active;await server.cancel();await rejected;release();await s.save;
+ assert.equal(s.status,'cancelled');assert.equal(server.active,null);
 });

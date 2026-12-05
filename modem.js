@@ -3,7 +3,8 @@
 const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
-const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
+// Append new prefixes so existing wire IDs keep their original meanings.
+const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2, 1 / 16, 1 / 32];
 // Keep wire IDs stable; removed modes 1 and 3 remain reserved.
 const MODES = ['bpsk', null, 'qpsk', null, '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
 const MODE_IDS = MODES.flatMap((name,id)=>name?[id]:[]);
@@ -35,7 +36,7 @@ const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
 const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
-const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT'];
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT','ABORT_FIN','ABORT_ACK'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
@@ -72,6 +73,8 @@ function getProfile(band, size, cp, mode, fec) {
   // The legacy configuration word has only two mode bits. QAM is negotiated
   // explicitly via custom profiles and must never alias a legacy profile ID.
   if(![0,2].includes(mode))throw new Error('旧版帧仅支持 BPSK 或 QPSK，请使用有效调制参数。');
+  // The legacy configuration word has only two prefix bits.
+  if(!Number.isInteger(cp)||cp<0||cp>3)throw new Error('旧版帧不支持此循环前缀，请使用自定义参数。');
   const geometryId = (((band << 2) | size) << 2) | cp;
   const id = (((geometryId << 2) | mode) << 2) | fec;
   if (profiles.has(id)) return profiles.get(id);
@@ -962,7 +965,7 @@ function validateSpec(value) {
   if (!value || typeof value !== 'object') throw new Error('调制参数缺失。');
   const {low, high, fft, cp, mode, fec} = value;
   if (![low, high, fft, cp, mode, fec].every(Number.isInteger) || low < 100 ||
-      high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp > 3 ||
+      high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp >= PREFIX_RATIOS.length ||
       !MODE_IDS.includes(mode) || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
   const bins = Math.floor(high * fft / RATE) - Math.ceil(low * fft / RATE) + 1;
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
