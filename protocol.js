@@ -4,7 +4,15 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:4000, fft:2048, cp:3, mode:0,
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
 const PROTOCOL_VERSION = 4;
-const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+function waitMs(ms, signal) {
+  aborted(signal);
+  return new Promise((resolve,reject) => {
+    const finish=() => { signal?.removeEventListener('abort',cancel); resolve(); };
+    const timer=setTimeout(finish,ms);
+    const cancel=() => { clearTimeout(timer); signal.removeEventListener('abort',cancel); reject(new Error('传输已取消。')); };
+    signal?.addEventListener('abort',cancel,{once:true});
+  });
+}
 function aborted(signal) { if (signal?.aborted) throw new Error('传输已取消。'); }
 function timeoutFor(profile, frames = 1) { return Math.ceil((profile.frame / RATE * frames + 3) * 1000); }
 function sessionId() { return randomId().toString(16).padStart(8,'0') + randomId().toString(16).padStart(8,'0'); }
@@ -31,7 +39,7 @@ class ReliableTransfer {
   constructor(node, session) {
     this.node=node; this.session=session; this.status=new Uint8Array(session.info.count);
     this.retries=new Uint8Array(session.info.count); this.seq=randomId() & 65535;
-    this.window=session.options.window; this.clean=0; this.silent=0; this.probe=0; this.resent=0;
+    this.window=session.options.window; this.clean=0; this.resent=0;
     this.complete=false; this.sent=0;
   }
   report() {
@@ -47,7 +55,8 @@ class ReliableTransfer {
       if (retry) this.resent++; else this.sent++;
       this.report(); this.node.touch(s);
     });
-    if (retry) for (const i of indexes) this.retries[i]++;
+    // Retries are unlimited; saturate rather than wrapping back to a weaker profile.
+    if (retry) for (const i of indexes) this.retries[i]=Math.min(255,this.retries[i]+1);
   }
   async query(indexes, span) {
     const bitmap=new Uint8Array(Math.ceil(span.size/8));
@@ -55,8 +64,6 @@ class ReliableTransfer {
     const frame={kind:'poll',short:true,id:this.session.info.id,count:this.status.length,
       seq:this.seq=(this.seq+1)&65535,start:span.start,size:span.size,bitmap};
     const response=await this.node.poll(frame,this.session);
-    if (!response) { this.silent++; return null; }
-    this.silent=0;
     if (response.kind==='complete') {
       this.complete=true; this.status.fill(1); this.report(); return [];
     }
@@ -69,49 +76,36 @@ class ReliableTransfer {
   }
   async repair(indexes, span) {
     let targets=indexes.filter(i=>this.status[i]!==1), clean=true;
-    for (let round=0; targets.length && round<=MAX_RESENDS; round++) {
+    this.session.feedbackDelayed=false;
+    while (targets.length) {
       aborted(this.session.abort.signal);
       const missing=await this.query(targets,span);
-      if (missing===null) return false;
-      if (!missing.length) return clean;
+      if (!missing.length) return clean && !this.session.feedbackDelayed;
       clean=false;
-      if (round===MAX_RESENDS) return false;
       await this.send(missing,true); targets=missing;
     }
     return clean;
   }
   async run() {
-    const windows=[]; let offset=0;
+    let offset=0;
     while (offset<this.status.length && !this.complete) {
       const size=Math.min(this.window*PACKETS_PER_CHUNK,this.status.length-offset);
       const indexes=Array.from({length:size},(_,i)=>offset+i), span={start:offset,size};
-      windows.push({indexes,span}); await this.send(indexes);
-      if (this.silent<2 || ++this.probe>=3 || offset+size===this.status.length) {
-        this.probe=0;
-        const clean=await this.repair(indexes,span);
-        if (this.session.options.adaptive) {
-          this.clean=clean ? this.clean+1 : 0;
-          if (!clean) this.window=Math.max(1,Math.floor(this.window/2));
-          else if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
-        }
+      await this.send(indexes);
+      const clean=await this.repair(indexes,span);
+      if (this.session.options.adaptive) {
+        this.clean=clean ? this.clean+1 : 0;
+        if (!clean) this.window=Math.max(1,Math.floor(this.window/2));
+        else if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
       }
       offset+=size;
-    }
-    let silentRepairs=0;
-    for (const {indexes,span} of windows) {
-      if (this.complete) break;
-      if (indexes.every(i=>this.status[i]===1)) continue;
-      const before=this.silent;
-      await this.repair(indexes,span);
-      silentRepairs=this.silent>before ? silentRepairs+1 : 0;
-      if (silentRepairs>=2) break;
     }
     return {complete:this.complete, unresolved:Array.from(this.status).filter(s=>s!==1).length};
   }
 }
 class SoundNode {
-  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onReceived=()=>{},rpcTimeout=null}) {
-    Object.assign(this,{role,transport,files,onStatus,onProgress,onReceived,rpcTimeout});
+  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000}) {
+    Object.assign(this,{role,transport,files,onStatus,onProgress,onReceived,rpcTimeout,retryDelay});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
   }
@@ -130,6 +124,10 @@ class SoundNode {
   touch(session) {
     if (this.role!=='server' || this.active!==session) return;
     clearTimeout(this.lease);
+    this.lease=0;
+    // Once START is accepted, only completion, cancellation or an explicit error
+    // ends the transfer. Neither side may discard a session during an outage.
+    if(session.started)return;
     const longest=Math.max(...transferProfiles(session.options.spec,session.options.adaptive).map(p=>p.frame/RATE));
     this.lease=setTimeout(()=>this.release(session,'会话空闲超时，恢复静默监听。'),Math.max(180000,longest*4000));
   }
@@ -158,6 +156,10 @@ class SoundNode {
           return result.data;
         }
       } finally { clearTimeout(pending.timer); if(this.pending.get(key)===pending)this.pending.delete(key); }
+      if(attempts===Infinity) {
+        this.status('等待服务端确认，将持续重试；可取消当前传输。');
+        await waitMs(this.retryDelay,session.abort.signal);
+      }
     }
     throw new Error('服务端未应答，请确认其已开启监听，并调整设备距离或音量后重试。');
   }
@@ -206,6 +208,10 @@ class SoundNode {
     if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
     s.answering=true;
     try {
+      // Do not acknowledge the last packets before validation/acceptance finishes.
+      // A slow receiver can keep the sender polling the current window safely.
+      if(s.save)await s.save;
+      aborted(s.abort.signal);
       const status=s.assembler.windowStatus(poll.id,poll.start,poll.size,poll.bitmap);
       const frame={...poll,kind:s.status==='complete' ? 'complete':'report',received:status.received,bitmap:status.bitmap,short:true};
       await this.transport.sendControl(frame,CONTACT_SHORT,s.abort.signal);
@@ -213,7 +219,7 @@ class SoundNode {
     } finally { s.answering=false; }
   }
   async poll(frame,session) {
-    for(let attempt=0;attempt<2;attempt++) {
+    for(let attempt=0;;attempt++) {
       aborted(session.abort.signal);
       let resolve; const promise=new Promise(done=>{resolve=done;});
       const w={frame,session,resolve,timer:0}; this.pollWait=w;
@@ -221,10 +227,15 @@ class SoundNode {
         await this.transport.sendControl(frame,CONTACT_SHORT,session.abort.signal);
         w.timer=setTimeout(()=>resolve(null),this.rpcTimeout ?? timeoutFor(CONTACT_SHORT));
         const response=await promise; aborted(session.abort.signal);
-        if(response)return response;
+        if(response) {
+          if(attempt)this.status('已恢复应答，继续确认当前窗口。');
+          return response;
+        }
       } finally {clearTimeout(w.timer);if(this.pollWait===w)this.pollWait=null;}
+      session.feedbackDelayed=true;
+      if(!attempt)this.status('等待'+(this.role==='server'?'客户端':'服务端')+'回应，将持续重试当前窗口查询；可取消当前传输。');
+      await waitMs(this.retryDelay,session.abort.signal);
     }
-    return null;
   }
   async message(m) {
     if(!m || m.v!==PROTOCOL_VERSION || !/^[0-9a-f]{16}$/.test(m.sid) ||
@@ -284,6 +295,7 @@ class SoundNode {
     if(m.method==='START') {
       if(s.status==='preparing')await s.preparing;
       s.started=true;
+      this.touch(s);
       return {data:{started:true},after:()=>{
         if(s.direction==='send' && !s.task && !s.abort.signal.aborted) {
           s.status='transferring';s.sender=new ReliableTransfer(this,s);
@@ -331,20 +343,17 @@ class SoundNode {
       if(op==='put') {
         s.sender=new ReliableTransfer(this,s); const sent=await s.sender.run();
         if(sent.unresolved && !sent.complete)throw new Error('仍有缺包或未确认包，请重新上传。');
-        for(let i=0;i<12;i++) {
-          const status=await this.call('STATUS',{},s);
+        for(;;) {
+          const status=await this.call('STATUS',{},s,Infinity);
           if(status.status==='failed')throw new Error(status.error);
           if(status.status==='complete'){output=status.result;break;}
-          await waitMs(1000);aborted(s.abort.signal);
+          await waitMs(1000,s.abort.signal);
         }
         if(!output)throw new Error('未获得服务端接收完成的确认。');
       } else {
-        const timeout=Math.max(180000,s.info.count*customProfile(s.options.spec).frame/RATE*1000*12);
-        const deadline=Date.now()+timeout;
         while(!s.completionSent) {
           aborted(s.abort.signal);if(s.error)throw new Error(s.error);
-          if(Date.now()>deadline)throw new Error('文件接收超时，请重新请求。');
-          await waitMs(100);
+          await waitMs(100,s.abort.signal);
         }
         output=s.result;
         if(op==='list') {
@@ -357,7 +366,7 @@ class SoundNode {
           output=manifest.files;
         }
       }
-      await this.call('CLOSE',{},s);
+      await this.call('CLOSE',{},s,Infinity);
       this.release(s,op==='put'?'上传成功，服务端已接收，请在服务端保存到本机。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
       return output;
     } catch(error) {await this.cancel(error.message);throw error;}

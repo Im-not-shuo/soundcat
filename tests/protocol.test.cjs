@@ -43,11 +43,11 @@ class Transport{
 }
 const options={spec:{low:2500,high:6500,fft:1024,cp:3,mode:2,fec:0},window:4,adaptive:true};
 async function pair(t,clientOptions={},serverOptions={}){
- const {api}=environment(),files=new TestFiles(),a=new Transport(api,clientOptions),b=new Transport(api,serverOptions);a.peer=b;b.peer=a;
- const client=new api.SoundNode({role:'client',transport:a,rpcTimeout:10});
- const server=new api.SoundNode({role:'server',transport:b,files,rpcTimeout:10});
+ const {api,context}=environment(),files=new TestFiles(),a=new Transport(api,clientOptions),b=new Transport(api,serverOptions);a.peer=b;b.peer=a;
+ const client=new api.SoundNode({role:'client',transport:a,rpcTimeout:10,retryDelay:1});
+ const server=new api.SoundNode({role:'server',transport:b,files,rpcTimeout:10,retryDelay:1});
  t.after(async()=>{await client.stop();await server.stop();});await server.start();
- return {api,files,client,server,a,b};
+ return {api,context,files,client,server,a,b};
 }
 function file(name,bytes){return {name,size:bytes.length,arrayBuffer:async()=>Uint8Array.from(bytes).buffer};}
 
@@ -89,10 +89,84 @@ test('repeated packet loss is selectively repaired with robust fallback paramete
  assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===5).length,3);
  assert.ok(a.log.some(x=>x.kind==='data'&&x.profile.mode===0));
 });
-test('final repair pass revisits exhausted windows',async t=>{
- let losses=4;const {files,client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
- await client.transact('put',options,file('final.bin',new Uint8Array(40000)));
- assert.equal(files.writes,1);assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===5).length,5);
+test('missing packets are repaired beyond the old limit before any next-window data is sent',async t=>{
+ let losses=260;const {files,client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
+ await client.transact('put',{...options,adaptive:false},file('repair.bin',new Uint8Array(40000)));
+ assert.equal(files.writes,1);assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===5).length,261);
+ const next=a.log.findIndex(x=>x.kind==='data'&&x.index===64);
+ assert.equal(a.log.slice(0,next).filter(x=>x.kind==='data'&&x.index===5).length,261);
+ assert.ok(a.log.slice(next).filter(x=>x.kind==='poll').every(x=>x.frame.start>=64));
+});
+test('many repairs retain the strongest fallback instead of overflowing the retry counter',async t=>{
+ let losses=260;const {client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
+ await client.transact('put',options,file('fallback.bin',new Uint8Array(5000)));
+ const repairs=a.log.filter(x=>x.kind==='data'&&x.index===5).slice(2);
+ assert.equal(repairs.length,259);
+ assert.ok(repairs.every(x=>JSON.stringify(x.profile.spec)===JSON.stringify(repairs[0].profile.spec)));
+});
+for(const op of ['put','get'])test(op+' pauses at the current window throughout lost feedback and resumes after recovery',async t=>{
+ const {client,server,files,a,b,context}=await pair(t);
+ const sender=op==='put'?a:b,receiver=op==='put'?b:a,messages=[];
+ (op==='put'?client:server).onStatus=text=>messages.push(text);
+ let dropped=0;
+ receiver.options.dropControl=frame=>{
+  if(!['report','complete'].includes(frame.kind)||frame.start!==0)return false;
+  assert.equal(sender.log.some(x=>x.kind==='data'&&x.index>=64),false);
+  assert.equal(server.lease,0,'active transfer must not have an idle-expiry timer');
+  // Advance beyond the old overall download deadline while the link is silent.
+  if(dropped===2)vm.runInContext('Date.now=()=>9000000000000',context);
+  return dropped++<6;
+ };
+ const bytes=Uint8Array.from({length:40000},(_,i)=>i%251);files.files.set('outage.bin',bytes);
+ const result=await client.transact(op,{...options,adaptive:false},op==='put'?file('outage.bin',bytes):'outage.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('outage.bin'):Uint8Array.from(result.content),bytes);
+ assert.equal(dropped,7);
+ const next=sender.log.findIndex(x=>x.kind==='data'&&x.index===64);
+ assert.equal(sender.log.slice(0,next).filter(x=>x.kind==='poll').length,7);
+ assert.ok(messages.some(text=>text.includes('等待')&&text.includes('持续重试')));
+ assert.ok(messages.some(text=>text.includes('恢复应答')));
+ assert.equal(client.active,null);assert.equal(server.active,null);
+});
+test('an outage remains cancellable during the pause between repeated queries',async t=>{
+ const {client,server,files,a}=await pair(t,{}, {dropControl:()=>true});
+ client.retryDelay=10000;
+ let waiting;
+ const notified=new Promise(resolve=>{waiting=resolve;});
+ client.onStatus=text=>{if(text.includes('持续重试当前窗口'))waiting();};
+ const result=assert.rejects(client.transact('put',options,file('cancel-outage.bin',new Uint8Array(40000))),/取消/);
+ await notified;await client.cancel();await result;
+ assert.equal(a.log.some(x=>x.kind==='data'&&x.index>=64),false);
+ assert.equal(files.writes,0);assert.equal(client.active,null);assert.equal(server.active,null);
+});
+test('server cancellation stops repeated download queries without sending the next window',async t=>{
+ const {client,server,files,a,b}=await pair(t,{dropControl:()=>true});
+ files.files.set('cancel.bin',new Uint8Array(40000));server.retryDelay=10000;
+ let waiting;const notified=new Promise(resolve=>{waiting=resolve;});
+ server.onStatus=text=>{if(text.includes('持续重试当前窗口'))waiting();};
+ const result=assert.rejects(client.transact('get',options,'cancel.bin'),/取消/);
+ await notified;const task=server.active.task;
+ await server.cancel();await task;
+ assert.equal(server.active,null);assert.equal(server.pollWait,null);
+ assert.equal(b.log.some(x=>x.kind==='data'&&x.index>=64),false);
+ await client.cancel();await result;
+});
+test('slow final acceptance waits for verified completion without duplicate uploads',async t=>{
+ const {client,files,a}=await pair(t);const receive=files.receive.bind(files);
+ files.receive=async(...args)=>{await new Promise(resolve=>setTimeout(resolve,80));return receive(...args);};
+ const result=await client.transact('put',options,file('slow.bin',new Uint8Array(1000)));
+ assert.equal(result.received,'slow.bin');assert.equal(files.writes,1);
+ assert.ok(a.log.filter(x=>x.kind==='poll').length>2);
+});
+test('final status and close confirmation survive more than three lost responses',async t=>{
+ const {client,server,files,a,b}=await pair(t);const dropped={STATUS:0,CLOSE:0};
+ b.options.dropMessage=message=>{
+  const request=a.log.find(x=>x.kind==='rpc'&&x.message.rid===message.rid)?.message;
+  if(message.type==='response'&&request?.method in dropped)return dropped[request.method]++<5;
+  return false;
+ };
+ await client.transact('put',options,file('confirm.bin',Uint8Array.of(1)));
+ assert.equal(dropped.STATUS,6);assert.equal(dropped.CLOSE,6);
+ assert.equal(files.writes,1);assert.equal(server.active,null);
 });
 test('missing files and traversal requests cannot escape the files',async t=>{
  const {client,files}=await pair(t);

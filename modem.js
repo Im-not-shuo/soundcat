@@ -43,18 +43,6 @@ const CONTROL_CAP_SHORT = 1;                     // capability in header byte 14
 const CONTROL_VERSION = 1;
 const CONTROL_HEAD = 12;                          // bytes ahead of the bitmap
 const SHORT_WINDOW_PACKETS = (SHORT_PACKET - HEADER - 4 - CONTROL_HEAD) * 8;
-const POLLED_CHUNKS = 4;                          // 半双工默认查询窗口（块）
-const POLL_GUARD = 0.25;                          // 查询播完后的收发保护间隔
-const REPORT_LEAD = 0.7;                          // 应答前静默，必须大于 POLL_GUARD
-const REPORT_TIMEOUT = 5;                         // 等待汇报的秒数
-const RESUME_GAP = 0.8;                           // 汇报后让出信道再重发
-const POLL_RETRIES = 1;                           // 未收到汇报时补问的次数
-const MAX_RESENDS = 3;                           // 每个窗口最多实际补发 3 次，随后再确认
-const MAX_SILENT_REPAIR_WINDOWS = 2;              // 收尾连续无应答时停止，保留未确认状态
-const FINAL_REPAIR_PASSES = 1;                    // 所有窗口发送后再检查遗留包
-const PROBE_WINDOWS = 3;                          // 降级后每 3 个窗口试探恢复
-const COMPLETION_LINGER_MS = 30000;               // 校验成功后继续应答，可由查询延长
-const SILENT_GIVEUP = 2;                          // 连续无汇报的窗口数上限
 
 function codingPositions(steps, pattern) {
   let sequenceIndex = 0;
