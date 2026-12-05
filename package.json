@@ -4,8 +4,9 @@
   "private": true,
   "description": "Browser-only acoustic sharing of user-selected files",
   "scripts": {
+    "build": "node tools/build-single.mjs",
     "start": "node tools/serve.mjs",
-    "test": "node --test tests/*.test.cjs"
+    "test": "node tools/build-single.mjs --check && node --test tests/*.test.cjs"
   },
   "engines": {
     "node": ">=18"

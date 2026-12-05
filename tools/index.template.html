@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Soundcat · 声波文件分享</title><link rel="stylesheet" href="style.css">
+<script defer src="modem.js"></script><script defer src="files.js"></script>
+<script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="app.js"></script>
+</head>
+<body><main>
+<header><p class="eyebrow">SOUNDCAT</p><h1>用声音连接文件</h1>
+<p>服务端选择要共享的本机文件并静默监听，客户端主动请求列表、下载或上传。两台设备之间的文件与请求均通过声音传输。</p></header>
+<section class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
+<p class="hint">联络参数固定：2–10 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
+<output id="warning" role="alert"></output>
+<section id="server-panel" hidden>
+<h2>服务端共享文件</h2><p>选择本机允许客户端下载的文件。客户端获取的列表仅包含这里选中的文件。</p>
+<div class="row"><label class="file-label">选择可发送文件（可多选，每个最多 8 MiB）<input id="share-files" type="file" multiple></label><button id="clear-shared" disabled>清空共享列表</button></div>
+<div class="table-wrap"><table><thead><tr><th>共享文件</th><th>大小</th><th>操作</th></tr></thead><tbody id="shared-files"><tr><td colspan="3">尚未选择文件</td></tr></tbody></table></div>
+<p class="hint">不会复制到浏览器缓存或任何目录。关闭或刷新页面后需要重新选择文件；移除共享文件不会删除本机原文件。</p>
+<div class="row"><button id="start-server">开始静默监听</button><button id="stop-server" disabled>停止服务</button></div>
+<p class="hint">请保持页面在前台。开启监听不会主动发声；收到客户端请求后才会回应。</p>
+<h2>客户端上传的文件</h2><p class="hint">接收并校验后，请手动保存到本机。刷新或关闭页面会丢失未保存文件；收到的文件不会自动加入共享列表。</p>
+<div class="table-wrap"><table><thead><tr><th>已接收文件</th><th>大小</th><th>操作</th></tr></thead><tbody id="received-files"><tr><td colspan="3">尚未收到上传文件</td></tr></tbody></table></div>
+</section>
+<section id="client-panel">
+<h2>客户端</h2><p>先让另一台设备开启服务端监听，再请求其文件列表。首次联络较慢，请等候应答。</p>
+<button id="auto-negotiate">自动协商传输参数</button>
+<p class="hint">分频段探测并双向试包，选择通过测试的较快参数。需要数分钟，两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz，实际可用范围取决于设备。</p>
+<output id="negotiation-result" aria-live="polite"></output>
+<details id="data-settings"><summary>正式传输参数</summary><div class="settings">
+<label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
+<label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
+<label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
+<label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option></select></label>
+<label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
+<label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
+</div><label class="check"><input id="adaptive" type="checkbox" checked>自动调整窗口和补发参数</label>
+<p class="hint">16-QAM 和 64-QAM 更依赖信号质量，建议先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
+<output id="profile-summary"></output><p class="hint">这些参数由客户端通过固定联络信道告知服务端。频率按 Hz 填写；首次选择较宽频带前，请确认两台设备都能收发该频段。</p></details>
+<div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
+<div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
+<div class="upload"><label for="upload-file">从本设备选择要上传的文件（最多 8 MiB）</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
+<a id="download-result" class="button" download hidden>保存下载的文件</a>
+</section>
+<section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
+<output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
+<p class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
+<button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
+<footer>麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
+</main></body></html>
