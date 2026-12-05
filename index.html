@@ -55,11 +55,11 @@
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
-<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
 </div><label class="check"><input id="adaptive" type="checkbox" checked>自动调整窗口和补发参数</label>
-<p class="hint">16-QAM 和 64-QAM 更依赖信号质量。半双工可先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
+<p class="hint">16-QAM、64-QAM 和 256-QAM 随阶数提高更依赖信号质量。半双工可先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
@@ -76,8 +76,8 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam'];
-const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6];
+const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam'];
+const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -381,7 +381,7 @@ function trainingSymbol(geometry, differential) {
 
 // Square QAM: reflected Gray labels on each axis, unit average complex energy.
 // The array is indexed by the transmitted axis bit label, not amplitude order.
-const QAM_LEVELS = new Map([4,6].map(bits=>{
+const QAM_LEVELS = new Map([4,6,8].map(bits=>{
   const order=1<<(bits/2),normalization=Math.sqrt(2*(order*order-1)/3);
   const levels=new Float64Array(order);
   for(let index=0;index<order;index++)levels[index^(index>>1)]=(2*index+1-order)/normalization;
@@ -1094,7 +1094,7 @@ function transferProfiles(spec, adaptive) {
   const specs = [validateSpec(spec)];
   if (adaptive) {
     if(specs[0].mode>=4) {
-      const modes=specs[0].mode===5?[4,2,0]:[2,0];
+      const modes=[5,4,2,0].filter(mode=>mode<specs[0].mode);
       for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
     } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
   }
@@ -1320,6 +1320,7 @@ class AutoNegotiator {
     // A short ordered rate ladder gives a useful result without separately
     // searching every FFT/prefix/FEC combination. Detailed mode remains available.
     const choices=[
+      {low:2000,high:maxFrequency,fft:512,cp:0,mode:6,fec:3},
       {low:2000,high:maxFrequency,fft:512,cp:0,mode:5,fec:3},
       {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:1,mode:5,fec:1},
       {low:2000,high:maxFrequency,fft:2048,cp:3,mode:5,fec:0},
@@ -1352,9 +1353,10 @@ class AutoNegotiator {
   async runDetailed(maxFrequency) {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
+    const refinements=2*(MODES.length+FFT_SIZES.length+4+4);
     // Later candidates depend on measured bands; budget their remaining count
     // using the current frame duration, then revise at each search phase.
-    this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+36;
+    this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+refinements;
     this.remainingChecks=8;
     const usable=[];
     for(const [low,top] of bands) {
@@ -1369,7 +1371,7 @@ class AutoNegotiator {
       const prior=merged.at(-1);
       if(prior&&band[0]<=prior[1])prior[1]=Math.max(prior[1],band[1]);else merged.push([...band]);
     }
-    this.remainingScreen=merged.length+36;
+    this.remainingScreen=merged.length+refinements;
     for(const [low,high] of merged)await this.test({...base,low,high});
     // Refine two promising frequency bands, holding the remaining dimensions
     // fixed at each step. This is a bounded search, not a claim of global optimality.
@@ -1390,8 +1392,8 @@ class AutoNegotiator {
     }
     this.remainingScreen=0;
     const selected={},verification=new Map();
-    // Keep modulation diversity: three fast 64-QAM variants must not crowd out
-    // 16-QAM/QPSK when longer trials expose a marginal high-order channel.
+    // Keep modulation diversity: variants of a high-order mode must not crowd
+    // out lower orders when longer trials expose a marginal channel.
     for(const direction of ['upload','download']) {
       const verified=[],modes=new Set(),finalists=this.ranked(direction).filter(candidate=>{
         if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;

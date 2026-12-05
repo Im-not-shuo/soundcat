@@ -4,8 +4,8 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam'];
-const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6];
+const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam'];
+const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -309,7 +309,7 @@ function trainingSymbol(geometry, differential) {
 
 // Square QAM: reflected Gray labels on each axis, unit average complex energy.
 // The array is indexed by the transmitted axis bit label, not amplitude order.
-const QAM_LEVELS = new Map([4,6].map(bits=>{
+const QAM_LEVELS = new Map([4,6,8].map(bits=>{
   const order=1<<(bits/2),normalization=Math.sqrt(2*(order*order-1)/3);
   const levels=new Float64Array(order);
   for(let index=0;index<order;index++)levels[index^(index>>1)]=(2*index+1-order)/normalization;
@@ -1022,7 +1022,7 @@ function transferProfiles(spec, adaptive) {
   const specs = [validateSpec(spec)];
   if (adaptive) {
     if(specs[0].mode>=4) {
-      const modes=specs[0].mode===5?[4,2,0]:[2,0];
+      const modes=[5,4,2,0].filter(mode=>mode<specs[0].mode);
       for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
     } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
   }

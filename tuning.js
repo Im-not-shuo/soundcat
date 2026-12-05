@@ -67,6 +67,7 @@ class AutoNegotiator {
     // A short ordered rate ladder gives a useful result without separately
     // searching every FFT/prefix/FEC combination. Detailed mode remains available.
     const choices=[
+      {low:2000,high:maxFrequency,fft:512,cp:0,mode:6,fec:3},
       {low:2000,high:maxFrequency,fft:512,cp:0,mode:5,fec:3},
       {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:1,mode:5,fec:1},
       {low:2000,high:maxFrequency,fft:2048,cp:3,mode:5,fec:0},
@@ -99,9 +100,10 @@ class AutoNegotiator {
   async runDetailed(maxFrequency) {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
+    const refinements=2*(MODES.length+FFT_SIZES.length+4+4);
     // Later candidates depend on measured bands; budget their remaining count
     // using the current frame duration, then revise at each search phase.
-    this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+36;
+    this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+refinements;
     this.remainingChecks=8;
     const usable=[];
     for(const [low,top] of bands) {
@@ -116,7 +118,7 @@ class AutoNegotiator {
       const prior=merged.at(-1);
       if(prior&&band[0]<=prior[1])prior[1]=Math.max(prior[1],band[1]);else merged.push([...band]);
     }
-    this.remainingScreen=merged.length+36;
+    this.remainingScreen=merged.length+refinements;
     for(const [low,high] of merged)await this.test({...base,low,high});
     // Refine two promising frequency bands, holding the remaining dimensions
     // fixed at each step. This is a bounded search, not a claim of global optimality.
@@ -137,8 +139,8 @@ class AutoNegotiator {
     }
     this.remainingScreen=0;
     const selected={},verification=new Map();
-    // Keep modulation diversity: three fast 64-QAM variants must not crowd out
-    // 16-QAM/QPSK when longer trials expose a marginal high-order channel.
+    // Keep modulation diversity: variants of a high-order mode must not crowd
+    // out lower orders when longer trials expose a marginal channel.
     for(const direction of ['upload','download']) {
       const verified=[],modes=new Set(),finalists=this.ranked(direction).filter(candidate=>{
         if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;

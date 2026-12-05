@@ -287,41 +287,43 @@ test('manual frequencies above a peer sampling limit are rejected before file da
  await assert.rejects(client.transact('put',{...options,spec:{...options.spec,high:22000}},file('wide.bin',Uint8Array.of(1))),/采样范围/);
  assert.equal(a.log.some(x=>x.kind==='data'),false);
 });
-for(const mode of [4,5])test('QAM mode '+mode+' uploads and downloads through actual waveforms',async t=>{
+for(const mode of [4,5,6])test('QAM mode '+mode+' uploads and downloads through actual waveforms',async t=>{
  const {client,files}=await pair(t,{wave:true},{wave:true});
  const settings={...options,spec:{...options.spec,mode,fec:2}},bytes=Uint8Array.from({length:1500},(_,i)=>i%239);
  await client.transact('put',settings,file('qam.bin',bytes));
  assert.deepEqual(files.uploads.get('qam.bin'),bytes);files.files.set('qam.bin',bytes);
  const result=await client.transact('get',settings,'qam.bin');assert.deepEqual(Uint8Array.from(result.content),bytes);
 });
-for(const mode of [4,5])test('QAM mode '+mode+' progressively falls back to BPSK without skipping missing packets',async t=>{
+for(const mode of [4,5,6])test('QAM mode '+mode+' progressively falls back to BPSK without skipping missing packets',async t=>{
  const {client,files,a}=await pair(t,{dropData:(index,profile)=>index===5&&profile.mode!==0});
  const bytes=Uint8Array.from({length:40000},(_,i)=>i%241);
  await client.transact('put',{...options,spec:{...options.spec,mode,fec:3}},file('fallback-qam.bin',bytes));
  assert.deepEqual(files.uploads.get('fallback-qam.bin'),bytes);
  const attempts=a.log.filter(x=>x.kind==='data'&&x.index===5);
- assert.deepEqual(attempts.map(x=>x.profile.mode),mode===5?[5,4,2,0]:[4,2,0]);
+ assert.deepEqual(attempts.map(x=>x.profile.mode),[6,5,4,2,0].filter(value=>value<=mode));
  assert.ok(attempts.slice(1).every(x=>x.profile.fec===0&&x.profile.spec.cp===3));
  const next=a.log.findIndex(x=>x.kind==='data'&&x.index===64);
  assert.equal(a.log.slice(0,next).filter(x=>x.kind==='data'&&x.index===5).length,attempts.length);
 });
-test('automatic tuning can select 64-QAM on a clean link and excludes it on a weak reverse link',async t=>{
+test('automatic tuning can select 256-QAM and independently fall back to 64-QAM or 16-QAM',async t=>{
  const {client,b}=await pair(t);
- const clean=await client.negotiate();assert.equal(clean.download.options.spec.mode,5);
- b.options.dropData=(_index,profile)=>profile.mode===5;
+ const clean=await client.negotiate();assert.equal(clean.download.options.spec.mode,6);
+ b.options.dropData=(_index,profile)=>profile.mode===6;
+ const mid=await client.negotiate();assert.equal(mid.download.options.spec.mode,5);assert.equal(mid.upload.options.spec.mode,6);
+ b.options.dropData=(_index,profile)=>profile.mode>=5;
  const weaker=await client.negotiate();assert.equal(weaker.download.options.spec.mode,4);
- assert.equal(weaker.upload.options.spec.mode,5);
+ assert.equal(weaker.upload.options.spec.mode,6);
  assert.equal(weaker.download.received,8);assert.equal(weaker.upload.received,8);
 });
-test('detailed tuning retains working 16-QAM when 64-QAM fails longer verification',async()=>{
+test('detailed tuning retains working 16-QAM when higher QAM orders fail longer verification',async()=>{
  const {api}=environment(),controller=new AbortController();
- const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.mode===5?0:count,count}),()=>{},controller.signal);
+ const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.mode>=5?0:count,count}),()=>{},controller.signal);
  const result=await tuner.run(22000,true);
  assert.equal(result.download.options.spec.mode,4);assert.equal(result.download.received,8);
 });
 test('quick negotiation halves clean-link audio time while keeping eight-packet verification',async t=>{
  const {client,a,b,api}=await pair(t);const result=await client.negotiate();
- assert.equal(result.download.options.spec.mode,5);assert.equal(result.tested,1);
+ assert.equal(result.download.options.spec.mode,6);assert.equal(result.tested,1);
  assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
  const requests=a.log.filter(x=>x.kind==='rpc').map(x=>x.message.method);
  assert.equal(requests.filter(x=>x==='TUNE_PREPARE').length,result.tested);
@@ -339,7 +341,7 @@ test('quick tuning falls back to a verified robust candidate after fast profiles
  const tuner=new api.AutoNegotiator(async(spec,count)=>{calls.push({spec,count});return {up:count,down:count===8&&spec.mode>=4?0:count,count};},()=>{},new AbortController().signal);
  const result=await tuner.run(22000);
  assert.ok(result.download.options.spec.mode<4);assert.equal(result.download.count,8);assert.equal(result.download.received,8);
- assert.ok(calls.length<=15);
+ assert.ok(calls.length<=17);
 });
 test('quick tuning recovers using narrow BPSK when all initial bands fail',async()=>{
  const {api}=environment();
@@ -350,7 +352,7 @@ test('quick tuning recovers using narrow BPSK when all initial bands fail',async
 test('asymmetric tuning stops probing the confirmed direction and uses different file transfer profiles',async t=>{
  const {client,files,a,b}=await pair(t,{}, {dropData:(_i,p)=>p.mode!==0||p.spec.high>8000||p.spec.cp!==3});
  const result=await client.negotiate();
- assert.equal(result.upload.options.spec.mode,5);assert.equal(result.download.options.spec.mode,0);
+ assert.equal(result.upload.options.spec.mode,6);assert.equal(result.download.options.spec.mode,0);
  assert.equal(result.download.options.spec.high,8000);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
  assert.equal(a.log.filter(x=>x.kind==='data').length,8,'confirmed upload must not keep sending probes');
  assert.ok(a.log.some(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE'&&x.message.params.direction==='download'));
@@ -359,7 +361,7 @@ test('asymmetric tuning stops probing the confirmed direction and uses different
  files.files.set('asymmetric.bin',files.uploads.get('asymmetric.bin'));
  const downloaded=await client.transact('get',result.download.options,'asymmetric.bin');
  assert.deepEqual(Uint8Array.from(downloaded.content),bytes);
- assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===5));
+ assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===6));
  assert.ok(b.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===0));
 });
 
@@ -434,4 +436,18 @@ test('cancelled negotiation clears its estimate without reporting completion',as
  a.sendData=async(...args)=>{if(!cancel){cancel=true;await client.cancel();}return original(...args);};
  await assert.rejects(client.negotiate());assert.equal(events.at(-1),null);
  assert.ok(events.some(e=>e?.kind==='probe'&&Number.isFinite(e.seconds)));
+});
+
+test('quick 256-QAM negotiation passes full verification through actual waveforms',async t=>{
+ const {client}=await pair(t,{wave:true},{wave:true});const result=await client.negotiate();
+ for(const direction of ['upload','download']){
+  assert.equal(result[direction].options.spec.mode,6);assert.equal(result[direction].received,8);
+ }
+});
+test('simplex sends and receives 256-QAM through actual waveforms',async t=>{
+ const {sender,receiver,received,b}=await simplexPair(t,{wave:true});
+ const spec={...options.spec,mode:6,fec:3};await receiver.stop();await receiver.listen(spec);
+ const bytes=Uint8Array.from({length:1700},(_,i)=>i%251);
+ await sender.send(file('256qam.bin',bytes),spec);
+ assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);assert.equal(b.log.length,0);
 });
