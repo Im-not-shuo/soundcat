@@ -451,3 +451,37 @@ test('simplex sends and receives 256-QAM through actual waveforms',async t=>{
  await sender.send(file('256qam.bin',bytes),spec);
  assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);assert.equal(b.log.length,0);
 });
+
+test('both tuning modes choose maximum windows even when verification receives only seven packets',async()=>{
+ const {api}=environment();
+ for(const thorough of [false,true]){
+  const tuner=new api.AutoNegotiator(async(_spec,count)=>({up:count,down:count===8?7:count,count}),()=>{},new AbortController().signal);
+  const result=await tuner.run(22000,thorough);
+  assert.equal(result.upload.options.window,16);assert.equal(result.download.options.window,16);
+  assert.equal(result.download.received,7);assert.equal(result.download.options.adaptive,true);
+ }
+});
+for(const op of ['put','get'])test(op+' keeps maximum windows despite frequent packet loss and missing feedback',async t=>{
+ const lost=new Set();let lostReplies=3;
+ const senderOptions={dropData:index=>{if(index%19===0&&!lost.has(index)){lost.add(index);return true;}return false;}};
+ const receiverOptions={dropControl:frame=>['report','complete'].includes(frame.kind)&&lostReplies-->0};
+ const {client,files,a,b}=await pair(t,op==='put'?senderOptions:receiverOptions,op==='put'?receiverOptions:senderOptions);
+ const bytes=Uint8Array.from({length:300000},(_,i)=>i%251);files.files.set('large-window.bin',bytes);
+ const result=await client.transact(op,{...options,window:16},op==='put'?file('large-window.bin',bytes):'large-window.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('large-window.bin'):Uint8Array.from(result.content),bytes);
+ const log=(op==='put'?a:b).log,polls=log.filter(x=>x.kind==='poll');
+ assert.deepEqual([...new Set(polls.map(x=>x.frame.start))],[0,256,512]);
+ assert.ok(polls.filter(x=>x.frame.start<512).every(x=>x.frame.size===256));
+ const sends=new Map();for(const item of log.filter(x=>x.kind==='data'))sends.set(item.index,(sends.get(item.index)||0)+1);
+ for(const [index,count] of sends)assert.equal(count,lost.has(index)?2:1,'only missing packets should be repeated');
+ const next=log.findIndex(x=>x.kind==='data'&&x.index===256);
+ for(const index of [...lost].filter(i=>i<256))assert.equal(log.slice(0,next).filter(x=>x.kind==='data'&&x.index===index).length,2);
+});
+test('manual small windows grow only when adaptation is enabled',async t=>{
+ const {client,a}=await pair(t);const source=file('window.bin',new Uint8Array(100000));
+ for(const adaptive of [false,true]){
+  a.log=[];await client.transact('put',{...options,window:1,adaptive},source);
+  const sizes=a.log.filter(x=>x.kind==='poll').map(x=>x.frame.size);
+  assert.deepEqual(sizes.slice(0,3),adaptive?[16,16,32]:[16,16,16]);
+ }
+});

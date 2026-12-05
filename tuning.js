@@ -16,9 +16,9 @@ function acceptProbe(probe,packet) {
 }
 function probeScore(spec,result,direction='both') {
   const quality=(direction==='upload'?result.up:direction==='download'?result.down:Math.min(result.up,result.down))/result.count;
-  // A short clean trial allows a large starting window; observed loss uses a
-  // smaller one. Normal transfers keep adapting it with actual acknowledgements.
-  const window=quality===1?16:quality>=0.875?4:1;
+  // Favor throughput: amortize feedback over the largest supported window.
+  // Loss still affects candidate scoring and the final verification threshold.
+  const window=16;
   const seconds=customProfile(spec).frame/RATE;
   const feedbackSeconds=2*CONTACT_SHORT.frame/RATE+1.75;
   const bps=PAYLOAD*8*quality/(seconds+feedbackSeconds/(window*PACKETS_PER_CHUNK));

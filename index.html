@@ -57,8 +57,9 @@
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
-<label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked>自动调整窗口和补发参数</label>
+<label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
+</div><label class="check"><input id="adaptive" type="checkbox" checked>自动扩大窗口并调整补发参数</label>
+<p class="hint">吞吐量优先：默认和自动协商均使用最大 16 块窗口（最多 256 包）。缺包或查询超时不会缩窗，只补发缺失包；手动选小窗口后，开启自动适应可逐步扩大。</p>
 <p class="hint">16-QAM、64-QAM 和 256-QAM 随阶数提高更依赖信号质量。半双工可先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
@@ -1269,9 +1270,9 @@ function acceptProbe(probe,packet) {
 }
 function probeScore(spec,result,direction='both') {
   const quality=(direction==='upload'?result.up:direction==='download'?result.down:Math.min(result.up,result.down))/result.count;
-  // A short clean trial allows a large starting window; observed loss uses a
-  // smaller one. Normal transfers keep adapting it with actual acknowledgements.
-  const window=quality===1?16:quality>=0.875?4:1;
+  // Favor throughput: amortize feedback over the largest supported window.
+  // Loss still affects candidate scoring and the final verification threshold.
+  const window=16;
   const seconds=customProfile(spec).frame/RATE;
   const feedbackSeconds=2*CONTACT_SHORT.frame/RATE+1.75;
   const bps=PAYLOAD*8*quality/(seconds+feedbackSeconds/(window*PACKETS_PER_CHUNK));
@@ -1525,8 +1526,9 @@ class ReliableTransfer {
       const clean=await this.repair(indexes,span);
       if (this.session.options.adaptive) {
         this.clean=clean ? this.clean+1 : 0;
-        if (!clean) this.window=Math.max(1,Math.floor(this.window/2));
-        else if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
+        // Selective repair handles loss without increasing future query overhead.
+        // Smaller manually selected windows may grow, but never shrink on loss.
+        if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
       }
       offset+=size;
     }

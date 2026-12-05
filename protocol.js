@@ -101,8 +101,9 @@ class ReliableTransfer {
       const clean=await this.repair(indexes,span);
       if (this.session.options.adaptive) {
         this.clean=clean ? this.clean+1 : 0;
-        if (!clean) this.window=Math.max(1,Math.floor(this.window/2));
-        else if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
+        // Selective repair handles loss without increasing future query overhead.
+        // Smaller manually selected windows may grow, but never shrink on loss.
+        if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
       }
       offset+=size;
     }
