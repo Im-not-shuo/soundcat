@@ -4,7 +4,7 @@ import path from 'node:path';
 
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const read=name=>readFile(path.join(root,name),'utf8');
-const scripts=['modem.js','files.js','tuning.js','protocol.js','audio.js','app.js'];
+const scripts=['modem.js','files.js','tuning.js','protocol.js','audio.js','simplex.js','app.js'];
 let html=await read('tools/index.template.html');
 const css=await read('style.css');
 if(!html.includes('<link rel="stylesheet" href="style.css">'))throw new Error('Template stylesheet reference is missing.');

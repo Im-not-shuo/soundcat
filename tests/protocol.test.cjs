@@ -3,8 +3,8 @@ const {test:nodeTest}=require('node:test');const test=(name,fn)=>nodeTest(name,{
 const fs=require('node:fs');const path=require('node:path');const vm=require('node:vm');
 function environment(){
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,console,setTimeout,clearTimeout,Blob});
- for(const file of ['modem.js','files.js','tuning.js','protocol.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
- const api=vm.runInContext('({SoundNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_SHORT,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
+ for(const file of ['modem.js','files.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
+ const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
  return {api,context};
 }
 class TestFiles{
@@ -17,6 +17,7 @@ class Transport{
  constructor(api,options={}){this.api=api;this.options=options;this.log=[];this.profiles=[];this.started=false;}
  setProfiles(p){this.profiles=p;}
  async start(receive){this.receive=receive;this.started=true;}
+ async startPlayback(){this.playbackStarts=(this.playbackStarts||0)+1;}
  capabilities(){return {maxFrequency:this.options.maxFrequency??22000};}
  assertSpec(spec){if(spec.high>this.capabilities().maxFrequency)throw new Error('所选频率超过本机采样范围');}
  cancel(){}
@@ -25,7 +26,7 @@ class Transport{
  async sendMessage(message,profile,signal){
   if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'rpc',message,profile});
   if(this.options.dropMessage?.(message))return;
-  for(const bytes of this.api.rpcPackets(message)){
+ for(const bytes of this.api.rpcPackets(message,profile.packetBytes)){
    if(this.options.wave){this.deliver(this.api.demodulatePacket(this.api.modulateFrame(bytes,profile),0,profile));}
    else{const f=this.api.view(bytes);this.deliver({message:true,id:f.getUint32(4,true),index:f.getUint16(8,true),count:f.getUint16(10,true),block:bytes.slice(this.api.HEADER,this.api.HEADER+f.getUint16(12,true))});}
   }
@@ -318,15 +319,20 @@ test('detailed tuning retains working 16-QAM when 64-QAM fails longer verificati
  const result=await tuner.run(22000,true);
  assert.equal(result.download.options.spec.mode,4);assert.equal(result.download.received,8);
 });
-test('quick negotiation uses two clean-link trials and keeps full verification',async t=>{
- const {client,a}=await pair(t);const result=await client.negotiate();
- assert.equal(result.download.options.spec.mode,5);assert.equal(result.tested,2);
+test('quick negotiation halves clean-link audio time while keeping eight-packet verification',async t=>{
+ const {client,a,b,api}=await pair(t);const result=await client.negotiate();
+ assert.equal(result.download.options.spec.mode,5);assert.equal(result.tested,1);
  assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
  const requests=a.log.filter(x=>x.kind==='rpc').map(x=>x.message.method);
  assert.equal(requests.filter(x=>x==='TUNE_PREPARE').length,result.tested);
  assert.equal(requests.filter(x=>x==='TUNE_DOWN').length,result.tested);
  assert.equal(requests.includes('TUNE_UP_RESULT'),false);
- assert.equal(a.log.filter(x=>x.kind==='data').length,10);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,8);
+ const logs=[...a.log,...b.log],dataSeconds=logs.filter(x=>x.kind==='data').reduce((n,x)=>n+x.profile.frame/48000,0);
+ const rpcSeconds=logs.filter(x=>x.kind==='rpc').reduce((n,x)=>n+api.rpcPackets(x.message,x.profile.packetBytes).length*x.profile.frame/48000+0.95,0);
+ // Previous clean path: 12 full RPC frames, four data trains, 20 probes.
+ const oldSeconds=12*(api.CONTACT_PROFILE.frame/48000+0.95)+4*0.8+20*a.log.find(x=>x.kind==='data').profile.frame/48000;
+ assert.ok(rpcSeconds+dataSeconds+2*0.8<oldSeconds/2);
 });
 test('quick tuning falls back to a verified robust candidate after fast profiles fail final verification',async()=>{
  const {api}=environment(),calls=[];
@@ -346,7 +352,7 @@ test('asymmetric tuning stops probing the confirmed direction and uses different
  const result=await client.negotiate();
  assert.equal(result.upload.options.spec.mode,5);assert.equal(result.download.options.spec.mode,0);
  assert.equal(result.download.options.spec.high,8000);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
- assert.equal(a.log.filter(x=>x.kind==='data').length,10,'confirmed upload must not keep sending probes');
+ assert.equal(a.log.filter(x=>x.kind==='data').length,8,'confirmed upload must not keep sending probes');
  assert.ok(a.log.some(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE'&&x.message.params.direction==='download'));
  const bytes=Uint8Array.from({length:1000},(_,i)=>i%251);a.log=[];b.log=[];
  await client.transact('put',result.upload.options,file('asymmetric.bin',bytes));
@@ -355,4 +361,58 @@ test('asymmetric tuning stops probing the confirmed direction and uses different
  assert.deepEqual(Uint8Array.from(downloaded.content),bytes);
  assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===5));
  assert.ok(b.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===0));
+});
+
+test('compact RPC carries long Unicode filenames through actual sound waveforms',async t=>{
+ const {client,files}=await pair(t,{wave:true},{wave:true});
+ const name='声'.repeat(160)+'.bin',bytes=Uint8Array.of(1,2,3);
+ const uploaded=await client.transact('put',options,file(name,bytes));assert.equal(uploaded.received,name);
+ files.files.set(name,bytes);const downloaded=await client.transact('get',options,name);
+ assert.equal(downloaded.name,name);assert.deepEqual([...downloaded.content],[1,2,3]);
+});
+async function simplexPair(t,settings={}){
+ const {api}=environment(),a=new Transport(api,settings),b=new Transport(api);a.peer=b;b.peer=a;
+ const received=[],statuses=[];let feedback='';
+ const sender=new api.SimplexNode({transport:a}),receiver=new api.SimplexNode({transport:b,
+  onFile:r=>received.push(r),onFeedback:s=>{feedback=s;},onStatus:s=>statuses.push(s)});
+ // Any request for the sender's microphone is a regression.
+ a.start=async()=>{throw new Error('sender requested microphone');};
+ t.after(async()=>{await sender.stop();await receiver.stop();});await receiver.listen(options.spec);
+ return {api,a,b,sender,receiver,received,statuses,feedback:()=>feedback};
+}
+test('simplex transfers a verified file through waveforms without microphone or replies from sender',async t=>{
+ const {a,b,sender,received}=await simplexPair(t,{wave:true});
+ const bytes=Uint8Array.from({length:1500},(_,i)=>i%251);
+ await sender.send(file('single.bin',bytes),options.spec);
+ assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);
+ assert.equal(a.playbackStarts,1);assert.ok(a.log.every(x=>x.kind==='data'));assert.equal(b.log.length,0);
+ assert.equal(sender.active,null);
+});
+test('simplex missing-block feedback repairs only requested blocks and rejects another file',async t=>{
+ const {a,b,sender,received,feedback}=await simplexPair(t,{dropData:index=>index===18});
+ const bytes=Uint8Array.from({length:20000},(_,i)=>i%251),source=file('repair.bin',bytes);
+ await sender.send(source,options.spec);assert.equal(received.length,0);assert.match(feedback(),/^SC1-[0-9A-F]{8}:2$/);
+ const code=feedback();a.log=[];a.options.dropData=()=>false;
+ await assert.rejects(sender.send(file('wrong.bin',bytes),options.spec,code),/不匹配/);
+ assert.equal(a.log.length,0);
+ await sender.send(source,options.spec,code);
+ assert.deepEqual(a.log.map(x=>x.index),Array.from({length:16},(_,i)=>i+16));
+ assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);
+ assert.equal(feedback(),'');assert.equal(b.log.length,0);
+});
+test('simplex cancellation during file loading prevents playback',async t=>{
+ const {a,sender,received}=await simplexPair(t);let loaded;
+ const ready=new Promise(resolve=>{loaded=resolve;});let resume;
+ const source={name:'delayed.bin',size:1,arrayBuffer:()=>{loaded();return new Promise(resolve=>{resume=resolve;});}};
+ const sending=assert.rejects(sender.send(source,options.spec),/取消/);
+ await ready;await sender.stop();resume(Uint8Array.of(1).buffer);await sending;
+ assert.equal(a.log.length,0);assert.equal(received.length,0);assert.equal(sender.active,null);
+});
+test('simplex file CRC failure requires replay before exposing a download and sends no reply',async t=>{
+ const {a,b,sender,received,statuses}=await simplexPair(t);
+ const deliver=a.deliver.bind(a);a.deliver=packet=>{packet.block[packet.block.length-1]^=1;deliver(packet);};
+ await sender.send(file('corrupt.bin',Uint8Array.of(1)),options.spec);
+ assert.equal(received.length,0);assert.ok(statuses.some(s=>s.includes('校验失败')));assert.equal(b.log.length,0);
+ a.deliver=deliver;await sender.send(file('corrupt.bin',Uint8Array.of(1)),options.spec);
+ assert.equal(received.length,1);assert.deepEqual([...received[0].content],[1]);assert.equal(b.log.length,0);
 });

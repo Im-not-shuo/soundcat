@@ -5,12 +5,13 @@
 <link rel="icon" href="data:,">
 <title>Soundcat · 声波文件分享</title><link rel="stylesheet" href="style.css">
 <script defer src="modem.js"></script><script defer src="files.js"></script>
-<script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="app.js"></script>
+<script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="simplex.js"></script><script defer src="app.js"></script>
 </head>
 <body><main>
 <header><p class="eyebrow">SOUNDCAT</p><h1>用声音连接文件</h1>
 <p>服务端选择要共享的本机文件并静默监听，客户端主动请求列表、下载或上传。两台设备之间的文件与请求均通过声音传输。</p></header>
-<section class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
+<section><label>传输模式<select id="transmission-mode"><option value="half">半双工：自动协商与缺包补发</option><option value="simplex">单工：只发送，不应答</option></select></label></section>
+<section id="half-role" class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
 <p class="hint">联络参数固定：2–10 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
 <output id="warning" role="alert"></output>
 <section id="server-panel" hidden>
@@ -28,9 +29,24 @@
 <div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
 <p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
 <output id="negotiation-result" aria-live="polite"></output>
-<details id="data-settings"><summary>正式传输参数</summary>
-<label>参数方向<select id="transfer-direction"><option value="download">下载：服务端 → 客户端（含文件列表）</option><option value="upload">上传：客户端 → 服务端</option></select></label>
-<p class="hint">两个方向可使用不同的频率、调制、纠错、FFT、循环前缀和查询窗口。切换方向可查看或修改对应参数。</p><div class="settings">
+
+<div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
+<div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
+<div class="upload"><label for="upload-file">从本设备选择要上传的文件（最多 8 MiB）</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
+
+</section>
+<section id="simplex-panel" hidden><h2>单工传输</h2>
+<p>接收端先开启麦克风，两端在下方设置相同的频率和调制参数，再由发送端播放。单工不进行协商、查询或自动补发。</p>
+<label>单工角色<select id="simplex-role"><option value="send">发送</option><option value="receive">接收</option></select></label>
+<div id="simplex-send-panel"><label>选择本机文件（最多 8 MiB）<input id="simplex-file" type="file"></label>
+<label>可选：补发块编号或接收端反馈码<input id="simplex-chunks" type="text" placeholder="留空发送全部；例如 2,5-7"></label>
+<button id="simplex-send" disabled>播放文件</button><p class="hint">发送端只需扬声器，不申请麦克风权限。播放结束不代表对端已收齐。</p></div>
+<div id="simplex-receive-panel" hidden><button id="simplex-listen">开始单工接收</button>
+<p class="hint">接收期间保持静默。缺块时可让发送端重播原文件，或手动复制反馈码让其补发。</p><output id="simplex-feedback"></output></div>
+<button id="simplex-stop" disabled>停止单工任务</button></section>
+<section id="parameters-panel"><details id="data-settings"><summary>正式传输参数</summary>
+<label id="direction-label">参数方向<select id="transfer-direction"><option value="download">下载：服务端 → 客户端（含文件列表）</option><option value="upload">上传：客户端 → 服务端</option></select></label>
+<p id="direction-hint" class="hint">两个方向可使用不同的频率、调制、纠错、FFT、循环前缀和查询窗口。切换方向可查看或修改对应参数。</p><div class="settings">
 <label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
@@ -39,16 +55,12 @@
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
 </div><label class="check"><input id="adaptive" type="checkbox" checked>自动调整窗口和补发参数</label>
-<p class="hint">16-QAM 和 64-QAM 更依赖信号质量，建议先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
-<output id="profile-summary"></output><p class="hint">这些参数由客户端通过固定联络信道告知服务端。频率按 Hz 填写；首次选择较宽频带前，请确认两台设备都能收发该频段。</p></details>
-<div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
-<div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
-<div class="upload"><label for="upload-file">从本设备选择要上传的文件（最多 8 MiB）</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
-<a id="download-result" class="button" download hidden>保存下载的文件</a>
-</section>
+<p class="hint">16-QAM 和 64-QAM 更依赖信号质量。半双工可先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
+<output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
-<p class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
+<p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
+<a id="download-result" class="button" download hidden>保存下载的文件</a>
 <button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
 <footer>麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
 </main></body></html>

@@ -232,3 +232,23 @@ test('streaming receivers decode all QAM fallback stages alongside the fixed con
  })()`);
  assert.deepEqual(Array.from(result),['message',5,4,2,0,'poll']);
 });
+
+test('compact fragmented RPC decodes from streaming audio with Unicode and duplicate fragments',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},false,RPC_PACKET);
+  const message={name:'声波'.repeat(90),v:8},packets=rpcPackets(message,RPC_PACKET),assembler=new MessageAssembler();
+  let result=null,received=0;const r=new Receiver(packet=>{received++;result=assembler.accept(packet)||result;return false;},p);
+  for(const packet of [packets[1],...packets]){
+   const wave=modulateFrame(packet,p),all=new Float32Array(wave.length+4096);all.set(wave,2048);
+   for(let i=0;i<all.length;i+=2048)r.push(all.subarray(i,i+2048));
+  }
+  return received===packets.length+1&&JSON.stringify(result)===JSON.stringify(message);
+ })()`),true);
+});
+test('compact RPC accepts the maximum fragmented request and rejects oversize JSON',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const message={text:'a'.repeat(16373)},packets=rpcPackets(message,RPC_PACKET),assembler=new MessageAssembler();let result;
+  for(const bytes of packets){const f=view(bytes);result=assembler.accept({id:f.getUint32(4,true),index:f.getUint16(8,true),count:f.getUint16(10,true),block:bytes.slice(HEADER,HEADER+f.getUint16(12,true))});}
+  return packets.length===96&&result.text===message.text;
+ })()`),true);assert.throws(()=>a.run(`rpcPackets({text:'a'.repeat(16374)},RPC_PACKET)`),/过长/);
+});

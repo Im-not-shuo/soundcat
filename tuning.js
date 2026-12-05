@@ -67,10 +67,15 @@ class AutoNegotiator {
     ];
     choices.sort((a,b)=>probeScore(b,{up:2,down:2,count:2}).bps-probeScore(a,{up:2,down:2,count:2}).bps);
     const selected={};
+    let first=true;
     for(const spec of choices) {
       const pending=['upload','download'].filter(direction=>!selected[direction]);
-      const preliminary=await this.test(spec,2,pending.length===2?'both':pending[0]);
-      const ready=pending.filter(direction=>(direction==='upload'?preliminary.up:preliminary.down)===2);
+      let ready=pending;
+      if(!first) {
+        const preliminary=await this.test(spec,2,pending.length===2?'both':pending[0]);
+        ready=pending.filter(direction=>(direction==='upload'?preliminary.up:preliminary.down)===2);
+      }
+      first=false;
       if(!ready.length)continue;
       // Failed final verification advances down the ladder; it never applies
       // parameters based only on the two-packet screening result.

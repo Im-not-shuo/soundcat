@@ -25,6 +25,11 @@ class AudioTransport {
   assertSpec(spec) {
     if(spec.high>this.capabilities().maxFrequency)throw new Error('所选频率超过本机音频采样率允许的范围，请降低频率或使用自动协商。');
   }
+  async startPlayback() {
+    const Engine=window.AudioContext||window.webkitAudioContext;
+    if(!Engine)throw new Error('此浏览器不支持音频播放。');
+    this.context=new Engine();await this.context.resume();
+  }
   async start(onPacket) {
     this.onPacket=onPacket;
     if(this.stream)return;
@@ -62,7 +67,7 @@ class AudioTransport {
   enqueue(action,signal) {
     const epoch=this.epoch;
     const job=this.queue.catch(()=>{}).then(async()=>{
-      aborted(signal);if(epoch!==this.epoch||!this.stream)throw new Error('音频任务已停止。');
+      aborted(signal);if(epoch!==this.epoch||!this.context||this.context.state==='closed')throw new Error('音频任务已停止。');
       this.transmitting=true;
       try {await action(()=>{aborted(signal);if(epoch!==this.epoch)throw new Error('音频任务已取消。');});}
       finally{this.transmitting=false;this.resetReceivers();}
@@ -86,7 +91,7 @@ class AudioTransport {
   }
   sendMessage(message,profile,signal) {
     return this.enqueue(async check=>{
-      const packets=rpcPackets(message);
+      const packets=rpcPackets(message,profile.packetBytes);
       for(let i=0;i<packets.length;i++)await this.play(modulateFrame(packets[i],profile),check,i?0:0.7,i===packets.length-1?0.25:0);
     },signal);
   }

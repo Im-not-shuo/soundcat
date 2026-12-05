@@ -1,7 +1,8 @@
 'use strict';
 const $=id=>document.getElementById(id);
 const sharedFiles=new FileSelection(),receivedURLs=new Map();
-let node=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
+let node=null,simplex=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
+let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download';const directionSettings={};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 function log(message){
@@ -24,9 +25,18 @@ function transferOptions(op){
   return directionSettings[op==='put'?'upload':'download'];
 }
 function renderControls(){
-  const server=$('role').value==='server',active=busy||Boolean(node?.active),listening=Boolean(node?.running);
-  $('server-panel').hidden=!server;$('client-panel').hidden=server;$('role').disabled=active||listening;
+  const oneWay=$('transmission-mode').value==='simplex',server=$('role').value==='server';
+  const active=busy||Boolean(node?.active)||Boolean(simplex?.active),listening=Boolean(node?.running||simplex?.running);
+  $('server-panel').hidden=oneWay||!server;$('client-panel').hidden=oneWay||server;$('role').disabled=active||listening;
+  $('half-role').hidden=oneWay;$('simplex-panel').hidden=!oneWay;$('parameters-panel').hidden=!oneWay&&server;
+  $('transmission-mode').disabled=active||listening;$('simplex-role').disabled=active||listening;
+  $('simplex-send-panel').hidden=$('simplex-role').value!=='send';$('simplex-receive-panel').hidden=$('simplex-role').value!=='receive';
+  $('simplex-file').disabled=active;$('simplex-chunks').disabled=active;
+  $('simplex-send').disabled=active||!$('simplex-file').files.length;$('simplex-listen').disabled=active;
+  $('simplex-stop').disabled=!simplex?.active;
+  $('direction-label').hidden=oneWay;$('direction-hint').hidden=oneWay;$('simplex-settings-hint').hidden=!oneWay;$('half-status-hint').hidden=oneWay;
   for(const id of controls)$(id).disabled=active;
+  if(oneWay){$('window').disabled=true;$('adaptive').disabled=true;}
   $('gain').disabled=active||listening;
   $('share-files').disabled=active;$('clear-shared').disabled=active||!sharedFiles.selected.size;
   for(const button of document.querySelectorAll('[data-remove-shared]'))button.disabled=active;
@@ -34,9 +44,9 @@ function renderControls(){
   $('list-files').disabled=active;$('download-file').disabled=active||!selectedPath;
   $('auto-negotiate').disabled=active;
   $('tuning-depth').disabled=active;
-  $('transfer-direction').disabled=active;
+  $('transfer-direction').disabled=active||oneWay;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
-  $('cancel').disabled=!node?.active;
+  $('cancel').disabled=!node?.active&&!simplex?.active;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
@@ -45,6 +55,12 @@ async function getNode(){
   const transport=new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);node?.stop().catch(()=>{});}});
   node=new SoundNode({role:$('role').value,transport,files:sharedFiles,onStatus:log,onProgress:progress,onReceived:renderReceived});
   return node;
+}
+function getSimplex(){
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{});}}),
+    onStatus:log,onProgress:progress,onFeedback:text=>{$('simplex-feedback').textContent=text;},
+    onFile:result=>saveLink(new Blob([result.content]),result.name)});
+  simplex.transport.gain=Number($('gain').value);return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
@@ -115,13 +131,31 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
   }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
-$('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();}));
+$('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
+$('transmission-mode').addEventListener('change',()=>action(async()=>{
+  try{if(transmissionMode==='half')directionSettings[settingsDirection]=options();else simplexSettings=options();}
+  catch(error){$('transmission-mode').value=transmissionMode;throw error;}
+  if(node){await node.stop(true);node=null;}if(simplex)await simplex.stop();
+  transmissionMode=$('transmission-mode').value;
+  showSettings(transmissionMode==='simplex'?simplexSettings:directionSettings[settingsDirection]);
+  if(transmissionMode==='simplex')$('data-settings').open=true;
+}));
+$('simplex-role').addEventListener('change',renderControls);
+$('simplex-file').addEventListener('change',renderControls);
+$('simplex-send').addEventListener('click',()=>action(async()=>{
+  const spec=options().spec;busy=true;renderControls();
+  try{await getSimplex().send($('simplex-file').files[0],spec,$('simplex-chunks').value);}finally{busy=false;}
+}));
+$('simplex-listen').addEventListener('click',()=>action(async()=>{
+  const spec=options().spec;busy=true;renderControls();try{await getSimplex().listen(spec);}finally{busy=false;}
+}));
+$('simplex-stop').addEventListener('click',()=>action(async()=>{if(simplex)await simplex.stop();log('单工任务已停止。');}));
 $('transfer-direction').addEventListener('change',()=>action(async()=>{
   try{directionSettings[settingsDirection]=options();}catch(error){$('transfer-direction').value=settingsDirection;throw error;}
   settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
 }));
 for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
-window.addEventListener('pagehide',()=>{node?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
+window.addEventListener('pagehide',()=>{node?.stop();simplex?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
-directionSettings.upload=options();directionSettings.download=options();
+directionSettings.upload=options();directionSettings.download=options();simplexSettings=options();
 summary();renderControls();renderShared();renderReceived();

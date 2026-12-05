@@ -40,6 +40,7 @@ const REPORT_FRAME = 2;
 const COMPLETE_FRAME = 3;
 const SHORT_CONFIG_SIGNATURE = 0xa800;
 const SHORT_PACKET = 64;
+const RPC_PACKET = 192;
 const CONTROL_CAP_SHORT = 1;                     // capability in header byte 14 (ignored by v1)
 const CONTROL_VERSION = 1;
 const CONTROL_HEAD = 12;                          // bytes ahead of the bitmap
@@ -754,7 +755,7 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
   if (magic === MESSAGE_MAGIC && profile.custom && !profile.short) {
     const index = fields.getUint16(8, true), count = fields.getUint16(10, true);
     const length = fields.getUint16(12, true);
-    if (!count || count > 32 || index >= count || !length || length > PAYLOAD) return null;
+    if (!count || count > Math.ceil(16384/(profile.packetBytes-HEADER-4)) || index >= count || !length || length > profile.packetBytes-HEADER-4) return null;
     return {message: true, id, index, count, block: packet.slice(HEADER, HEADER + length)};
   }
   if (magic === CONTROL_MAGIC) {
@@ -762,7 +763,7 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
     const frame = parseControl(packet);
     return frame ? Object.assign(frame, {id, profile: known}) : null;
   }
-  if (profile.short || magic !== dataMagic(known)) return null;
+  if (profile.packetBytes !== PACKET || magic !== dataMagic(known)) return null;
   const index = fields.getUint16(8, true);
   const count = fields.getUint16(10, true);
   const length = fields.getUint16(12, true);
@@ -978,12 +979,13 @@ function validateSpec(value) {
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
   return {low, high, fft, cp, mode, fec};
 }
-function profileKey(spec, short = false) {
+function profileKey(spec, short = false, packetBytes = short ? SHORT_PACKET : PACKET) {
   const s = validateSpec(spec);
-  return [s.low, s.high, s.fft, s.cp, s.mode, s.fec, short ? 64 : PACKET].join(':');
+  return [s.low, s.high, s.fft, s.cp, s.mode, s.fec, packetBytes].join(':');
 }
-function customProfile(value, short = false) {
-  const spec = validateSpec(value), key = profileKey(spec, short);
+function customProfile(value, short = false, packetBytes = short ? SHORT_PACKET : PACKET) {
+  if(![SHORT_PACKET,RPC_PACKET,PACKET].includes(packetBytes)||(short&&packetBytes!==SHORT_PACKET)||(!short&&packetBytes===SHORT_PACKET))throw new Error('帧长度无效。');
+  const spec = validateSpec(value), key = profileKey(spec, short,packetBytes);
   if (customProfiles.has(key)) return customProfiles.get(key);
   const {low, high, fft: fftSize, cp, mode, fec} = spec;
   const spacing = RATE / fftSize, first = Math.ceil(low / spacing), last = Math.floor(high / spacing);
@@ -996,7 +998,7 @@ function customProfile(value, short = false) {
   const prefix = fftSize * PREFIX_RATIOS[cp];
   const geometry = {fftSize, spacing, first, last, pilots, nulls, data, signs, prefix,
     symbol: fftSize + prefix, lead: Math.min(96, Math.floor(prefix / 4))};
-  const packetBytes = short ? SHORT_PACKET : PACKET, steps = packetBytes * 8 + 6;
+  const steps = packetBytes * 8 + 6;
   const coding = codingPositions(steps, PUNCTURE[fec]);
   const bitsPerCarrier = BITS_PER_CARRIER[mode], slots = data.length * bitsPerCarrier;
   const dataSymbols = Math.ceil(coding.count / slots), frameBits = dataSymbols * slots;
@@ -1026,12 +1028,13 @@ function transferProfiles(spec, adaptive) {
   }
   return specs.map(s => customProfile(s));
 }
-function rpcPackets(message) {
+function rpcPackets(message,packetBytes=PACKET) {
+  if(![RPC_PACKET,PACKET].includes(packetBytes))throw new Error('请求帧长度无效。');
   const bytes = new TextEncoder().encode(JSON.stringify(message));
   if (!bytes.length || bytes.length > 16384) throw new Error('请求过长。');
-  const count = Math.ceil(bytes.length / PAYLOAD), id = randomId();
+  const payload=packetBytes-HEADER-4,count = Math.ceil(bytes.length / payload), id = randomId();
   return Array.from({length: count}, (_, index) => buildPacket(MESSAGE_MAGIC, id, index, count,
-    bytes.subarray(index * PAYLOAD, (index + 1) * PAYLOAD)));
+    bytes.subarray(index * payload, (index + 1) * payload),packetBytes));
 }
 function randomId() {
   if (globalThis.crypto?.getRandomValues) return crypto.getRandomValues(new Uint32Array(1))[0];

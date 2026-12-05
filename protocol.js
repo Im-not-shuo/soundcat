@@ -2,8 +2,9 @@
 // Both roles use this immutable rendezvous channel, including tuning reports.
 const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
+const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 7;
+const PROTOCOL_VERSION = 8;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -112,7 +113,7 @@ class SoundNode {
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
   profiles(session=null) {
-    const profiles=[CONTACT_PROFILE,CONTACT_SHORT];
+    const profiles=[CONTACT_RPC,CONTACT_SHORT];
     if (session) profiles.push(...transferProfiles(session.options.spec,session.options.adaptive));
     this.transport.setProfiles(profiles);
   }
@@ -137,7 +138,7 @@ class SoundNode {
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
       started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
-  async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_PROFILE,signal); }
+  async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const rid=randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
@@ -151,7 +152,7 @@ class SoundNode {
       try {
         await this.emit(message,session.abort.signal);
         if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
-          this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_PROFILE,4));
+          this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_RPC,['HELLO','STATUS'].includes(method)?12:4));
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
@@ -414,7 +415,7 @@ class SoundNode {
     await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id,direction},session);
     if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
     const up=await this.call('TUNE_DOWN',{id:probe.id},session,3,
-      timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_PROFILE,4));
+      timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_RPC,4));
     if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
     return {up:up.received,down:probe.seen.size,count};
   }
