@@ -2,6 +2,7 @@
 const $=id=>document.getElementById(id);
 const sharedFiles=new FileSelection(),receivedURLs=new Map();
 let node=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
+let settingsDirection='download';const directionSettings={};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 function log(message){
   $('status').textContent=message;const item=document.createElement('li');
@@ -13,6 +14,15 @@ function options(){return validateTransferOptions({spec:{low:Number($('frequency
   fft:Number($('fft').value),cp:Number($('cp').value),mode:Number($('mode').value),fec:Number($('fec').value)},
   window:Number($('window').value),adaptive:$('adaptive').checked});}
 function summary(){try{const p=customProfile(options().spec);$('profile-summary').textContent='单包约 '+(p.frame/RATE).toFixed(2)+' 秒 · 满包约 '+(PAYLOAD*8*RATE/p.frame/1000).toFixed(2)+' kbps（不含查询、补发）';}catch(error){$('profile-summary').textContent=error.message;}}
+function showSettings(settings){
+  $('frequency-low').value=settings.spec.low;$('frequency-high').value=settings.spec.high;
+  for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
+  $('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
+}
+function transferOptions(op){
+  directionSettings[settingsDirection]=options();
+  return directionSettings[op==='put'?'upload':'download'];
+}
 function renderControls(){
   const server=$('role').value==='server',active=busy||Boolean(node?.active),listening=Boolean(node?.running);
   $('server-panel').hidden=!server;$('client-panel').hidden=server;$('role').disabled=active||listening;
@@ -23,6 +33,8 @@ function renderControls(){
   $('start-server').disabled=listening||busy;$('stop-server').disabled=!listening;
   $('list-files').disabled=active;$('download-file').disabled=active||!selectedPath;
   $('auto-negotiate').disabled=active;
+  $('tuning-depth').disabled=active;
+  $('transfer-direction').disabled=active;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
   $('cancel').disabled=!node?.active;
 }
@@ -77,7 +89,7 @@ $('clear-shared').addEventListener('click',()=>action(async()=>{if(busy||node?.a
 $('start-server').addEventListener('click',()=>action(async()=>{busy=true;renderControls();try{const n=await getNode();await n.start();}finally{busy=false;}}));
 $('stop-server').addEventListener('click',()=>action(async()=>{if(node)await node.stop();node=null;}));
 async function request(op,file){
-  if(busy)return;const settings=options();busy=true;renderControls();
+  if(busy)return;const settings=transferOptions(op);busy=true;renderControls();
   try{const n=await getNode();const result=await n.transact(op,settings,file);
     if(op==='list'){remoteFiles=result;renderRemote();}
     else if(op==='get')saveLink(new Blob([result.content]),result.name);
@@ -91,19 +103,25 @@ $('upload').addEventListener('click',()=>action(()=>request('put',$('upload-file
 $('auto-negotiate').addEventListener('click',()=>action(async()=>{
   if(busy)return;busy=true;renderControls();$('negotiation-result').textContent='正在探测，请保持两端设备位置不变…';
   try {
-    const n=await getNode(),result=await n.negotiate(),settings=result.options;
-    $('frequency-low').value=settings.spec.low;$('frequency-high').value=settings.spec.high;
-    for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
-    $('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
-    $('negotiation-result').textContent='已应用：'+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
-      ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
-      ' · '+settings.window+' 块/窗口。双向复核：上传 '+result.up+'/'+result.count+'，下载 '+result.down+'/'+result.count+
-      '；估计有效速率 '+result.estimatedKbps.toFixed(2)+' kbps（非保证速率）。';
+    const n=await getNode(),result=await n.negotiate({thorough:$('tuning-depth').value==='thorough'});
+    for(const direction of ['upload','download'])directionSettings[direction]=result[direction].options;
+    showSettings(directionSettings[settingsDirection]);
+    $('negotiation-result').textContent='已分别应用：'+['upload','download'].map(direction=>{
+      const measured=result[direction],settings=measured.options;
+      return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
+        ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
+        ' · '+settings.window+' 块/窗口 · 复核 '+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
+    }).join('；')+'（非保证速率）。';
   }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();}));
+$('transfer-direction').addEventListener('change',()=>action(async()=>{
+  try{directionSettings[settingsDirection]=options();}catch(error){$('transfer-direction').value=settingsDirection;throw error;}
+  settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
+}));
 for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
 window.addEventListener('pagehide',()=>{node?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
+directionSettings.upload=options();directionSettings.download=options();
 summary();renderControls();renderShared();renderReceived();

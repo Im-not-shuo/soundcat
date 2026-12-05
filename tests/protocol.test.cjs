@@ -219,18 +219,18 @@ test('real file selection exposes only explicitly selected files and rejects rem
  assert.equal((await client.transact('list',options)).length,1);assert.equal(selected.received.size,1);
  selected.remove(id);await assert.rejects(client.transact('get',options,id),/已移除/);
 });
-test('automatic tuning selects a bidirectionally working profile within both device limits',async t=>{
+test('detailed tuning selects a bidirectionally working profile within both device limits',async t=>{
  const {client,server,files,a,b}=await pair(t,{maxFrequency:21000},
    {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||p.spec.cp<2||p.spec.fec>1||p.spec.mode===3});
- const result=await client.negotiate();
- assert.equal(result.maxFrequency,18000);assert.ok(result.options.spec.high<=12000);
- assert.ok(result.options.spec.cp>=2);assert.ok(result.options.spec.fec<=1);assert.notEqual(result.options.spec.mode,3);
- assert.equal(result.up,8);assert.equal(result.down,8);assert.ok(result.tested>8);
- assert.equal(result.options.adaptive,true);assert.equal(files.writes,0);
+ const result=await client.negotiate({thorough:true});
+ assert.equal(result.maxFrequency,18000);assert.ok(result.download.options.spec.high<=12000);
+ assert.ok(result.download.options.spec.cp>=2);assert.ok(result.download.options.spec.fec<=1);assert.notEqual(result.download.options.spec.mode,3);
+ assert.equal(result.upload.received,8);assert.equal(result.download.received,8);assert.ok(result.tested>8);
+ assert.equal(result.download.options.adaptive,true);assert.equal(files.writes,0);
  assert.equal(client.active,null);assert.equal(server.active,null);
  assert.ok([...a.log,...b.log].filter(x=>x.kind==='data').every(x=>x.profile.spec.high<=18000));
  const bytes=Uint8Array.from({length:2000},(_,i)=>i%241);
- await client.transact('put',result.options,file('tuned.bin',bytes));
+ await client.transact('put',result.upload.options,file('tuned.bin',bytes));
  assert.deepEqual(files.uploads.get('tuned.bin'),bytes);
 });
 test('no decodable reverse path fails tuning instead of claiming a fast connection',async t=>{
@@ -279,7 +279,7 @@ test('longer verification rejects a fast candidate that only passed the short tr
  const {api}=environment(),controller=new AbortController();
  const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.fec>0?0:count,count}),()=>{},controller.signal);
  const result=await tuner.run(22000);
- assert.equal(result.options.spec.fec,0);assert.equal(result.down,8);
+ assert.equal(result.download.options.spec.fec,0);assert.equal(result.download.received,8);
 });
 test('manual frequencies above a peer sampling limit are rejected before file data',async t=>{
  const {client,a}=await pair(t,{}, {maxFrequency:16000});
@@ -306,14 +306,53 @@ for(const mode of [4,5])test('QAM mode '+mode+' progressively falls back to BPSK
 });
 test('automatic tuning can select 64-QAM on a clean link and excludes it on a weak reverse link',async t=>{
  const {client,b}=await pair(t);
- const clean=await client.negotiate();assert.equal(clean.options.spec.mode,5);
+ const clean=await client.negotiate();assert.equal(clean.download.options.spec.mode,5);
  b.options.dropData=(_index,profile)=>profile.mode===5;
- const weaker=await client.negotiate();assert.equal(weaker.options.spec.mode,4);
- assert.equal(weaker.down,8);assert.equal(weaker.up,8);
+ const weaker=await client.negotiate();assert.equal(weaker.download.options.spec.mode,4);
+ assert.equal(weaker.upload.options.spec.mode,5);
+ assert.equal(weaker.download.received,8);assert.equal(weaker.upload.received,8);
 });
-test('a 64-QAM candidate that fails longer verification does not crowd out working 16-QAM',async()=>{
+test('detailed tuning retains working 16-QAM when 64-QAM fails longer verification',async()=>{
  const {api}=environment(),controller=new AbortController();
  const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.mode===5?0:count,count}),()=>{},controller.signal);
+ const result=await tuner.run(22000,true);
+ assert.equal(result.download.options.spec.mode,4);assert.equal(result.download.received,8);
+});
+test('quick negotiation uses two clean-link trials and keeps full verification',async t=>{
+ const {client,a}=await pair(t);const result=await client.negotiate();
+ assert.equal(result.download.options.spec.mode,5);assert.equal(result.tested,2);
+ assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ const requests=a.log.filter(x=>x.kind==='rpc').map(x=>x.message.method);
+ assert.equal(requests.filter(x=>x==='TUNE_PREPARE').length,result.tested);
+ assert.equal(requests.filter(x=>x==='TUNE_DOWN').length,result.tested);
+ assert.equal(requests.includes('TUNE_UP_RESULT'),false);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,10);
+});
+test('quick tuning falls back to a verified robust candidate after fast profiles fail final verification',async()=>{
+ const {api}=environment(),calls=[];
+ const tuner=new api.AutoNegotiator(async(spec,count)=>{calls.push({spec,count});return {up:count,down:count===8&&spec.mode>=4?0:count,count};},()=>{},new AbortController().signal);
  const result=await tuner.run(22000);
- assert.equal(result.options.spec.mode,4);assert.equal(result.down,8);
+ assert.ok(result.download.options.spec.mode<4);assert.equal(result.download.count,8);assert.equal(result.download.received,8);
+ assert.ok(calls.length<=15);
+});
+test('quick tuning recovers using narrow BPSK when all initial bands fail',async()=>{
+ const {api}=environment();
+ const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:spec.mode===0&&spec.high<=4000&&spec.cp===3?count:0,count}),()=>{},new AbortController().signal);
+ const result=await tuner.run(22000);
+ assert.equal(result.download.options.spec.mode,0);assert.equal(result.download.options.spec.high,4000);assert.equal(result.download.received,8);
+});
+test('asymmetric tuning stops probing the confirmed direction and uses different file transfer profiles',async t=>{
+ const {client,files,a,b}=await pair(t,{}, {dropData:(_i,p)=>p.mode!==0||p.spec.high>8000||p.spec.cp!==3});
+ const result=await client.negotiate();
+ assert.equal(result.upload.options.spec.mode,5);assert.equal(result.download.options.spec.mode,0);
+ assert.equal(result.download.options.spec.high,8000);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,10,'confirmed upload must not keep sending probes');
+ assert.ok(a.log.some(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE'&&x.message.params.direction==='download'));
+ const bytes=Uint8Array.from({length:1000},(_,i)=>i%251);a.log=[];b.log=[];
+ await client.transact('put',result.upload.options,file('asymmetric.bin',bytes));
+ files.files.set('asymmetric.bin',files.uploads.get('asymmetric.bin'));
+ const downloaded=await client.transact('get',result.download.options,'asymmetric.bin');
+ assert.deepEqual(Uint8Array.from(downloaded.content),bytes);
+ assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===5));
+ assert.ok(b.log.filter(x=>x.kind==='data').every(x=>x.profile.mode===0));
 });

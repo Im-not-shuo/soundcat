@@ -25,10 +25,12 @@
 </section>
 <section id="client-panel">
 <h2>客户端</h2><p>先让另一台设备开启服务端监听，再请求其文件列表。首次联络较慢，请等候应答。</p>
-<button id="auto-negotiate">自动协商传输参数</button>
-<p class="hint">分频段探测并双向试包，选择通过测试的较快参数。需要数分钟，两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz，实际可用范围取决于设备。</p>
+<div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
+<p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
 <output id="negotiation-result" aria-live="polite"></output>
-<details id="data-settings"><summary>正式传输参数</summary><div class="settings">
+<details id="data-settings"><summary>正式传输参数</summary>
+<label>参数方向<select id="transfer-direction"><option value="download">下载：服务端 → 客户端（含文件列表）</option><option value="upload">上传：客户端 → 服务端</option></select></label>
+<p class="hint">两个方向可使用不同的频率、调制、纠错、FFT、循环前缀和查询窗口。切换方向可查看或修改对应参数。</p><div class="settings">
 <label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>

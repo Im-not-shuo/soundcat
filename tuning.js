@@ -2,10 +2,10 @@
 // Probes are deterministic full-size packets, never file records. Both directions
 // must decode their CRC and match their contents; duplicates cannot raise the score.
 function createProbe(value) {
-  const spec=validateSpec(value?.spec),id=value.id,count=value.count;
-  if(!Number.isInteger(id)||id<0||id>0xffffffff||![3,8].includes(count))throw new Error('测试包参数无效。');
+  const spec=validateSpec(value?.spec),id=value.id,count=value.count,direction=value.direction??'both';
+  if(!Number.isInteger(id)||id<0||id>0xffffffff||![2,3,8].includes(count)||!['both','upload','download'].includes(direction))throw new Error('测试包参数无效。');
   const random=sequence(id||1),record=Uint8Array.from({length:count*PAYLOAD},()=>random()&255);
-  return {id,count,spec,record,indexes:Array.from({length:count},(_,i)=>i),seen:new Set(),sending:false,task:null};
+  return {id,count,spec,direction,record,indexes:Array.from({length:count},(_,i)=>i),seen:new Set(),sending:false,task:null};
 }
 function acceptProbe(probe,packet) {
   if(!probe||packet.control||packet.message||packet.id!==probe.id||packet.count!==probe.count||
@@ -14,8 +14,8 @@ function acceptProbe(probe,packet) {
   const offset=packet.index*PAYLOAD;
   if(packet.block.every((byte,i)=>byte===probe.record[offset+i]))probe.seen.add(packet.index);
 }
-function probeScore(spec,result) {
-  const quality=Math.min(result.up,result.down)/result.count;
+function probeScore(spec,result,direction='both') {
+  const quality=(direction==='upload'?result.up:direction==='download'?result.down:Math.min(result.up,result.down))/result.count;
   // A short clean trial allows a large starting window; observed loss uses a
   // smaller one. Normal transfers keep adapting it with actual acknowledgements.
   const window=quality===1?16:quality>=0.875?4:1;
@@ -26,27 +26,68 @@ function probeScore(spec,result) {
 }
 class AutoNegotiator {
   constructor(probe,onStatus,signal) {Object.assign(this,{probe,onStatus,signal});this.results=new Map();this.tested=0;}
-  async test(spec,count=3) {
+  async test(spec,count=3,direction='both') {
     aborted(this.signal);
     spec=validateSpec(spec);const key=profileKey(spec);
-    if(count===3&&this.results.has(key))return this.results.get(key);
+    const prior=this.results.get(key);
+    if(count<8&&prior&&(prior.direction==='both'||prior.direction===direction))return prior;
     this.tested++;
-    this.onStatus((count===8?'复核':'探测')+' #'+this.tested+'：'+spec.low+'–'+spec.high+' Hz · FFT '+spec.fft+
+    this.onStatus((count===8?'复核':'探测')+' #'+this.tested+'（'+(direction==='both'?'双向':direction==='upload'?'上传':'下载')+'）：'+spec.low+'–'+spec.high+' Hz · FFT '+spec.fft+
       ' · '+MODES[spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[spec.fec]+' · 前缀 '+PREFIX_RATIOS[spec.cp]);
-    const result=await this.probe(spec,count);
+    const result=await this.probe(spec,count,direction);
     if(result.count!==count||![result.up,result.down].every(x=>Number.isInteger(x)&&x>=0&&x<=count))throw new Error('双向测试结果无效。');
-    const scored=probeScore(spec,result);
-    if(count===3)this.results.set(key,scored);
+    const scored=probeScore(spec,{...result,direction});
+    if(count<8)this.results.set(key,scored);
     return scored;
   }
-  ranked() {return [...this.results.values()].filter(r=>r.quality>=2/3).sort((a,b)=>b.bps-a.bps);}
-  async run(maxFrequency) {
+  ranked(direction) {
+    return [...this.results.values()].filter(r=>r.direction==='both'||r.direction===direction)
+      .map(r=>probeScore(r.spec,r,direction)).filter(r=>r.quality>=2/3).sort((a,b)=>b.bps-a.bps);
+  }
+  result(selected,maxFrequency) {
+    const pack=(best,direction)=>({options:{spec:best.spec,window:best.window,adaptive:true},
+      received:direction==='upload'?best.up:best.down,count:best.count,estimatedKbps:best.bps/1000});
+    const upload=pack(selected.upload,'upload'),download=pack(selected.download,'download');
+    return {upload,download,tested:this.tested,maxFrequency};
+  }
+  async run(maxFrequency,thorough=false) {
+    return thorough?this.runDetailed(maxFrequency):this.runQuick(maxFrequency);
+  }
+  async runQuick(maxFrequency) {
+    // A short ordered rate ladder gives a useful result without separately
+    // searching every FFT/prefix/FEC combination. Detailed mode remains available.
+    const choices=[
+      {low:2000,high:maxFrequency,fft:512,cp:0,mode:5,fec:3},
+      {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:1,mode:5,fec:1},
+      {low:2000,high:maxFrequency,fft:2048,cp:3,mode:5,fec:0},
+      {low:2000,high:Math.min(16000,maxFrequency),fft:1024,cp:2,mode:4,fec:0},
+      {low:2000,high:10000,fft:1024,cp:3,mode:2,fec:0},
+      {low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},
+      {low:2000,high:4000,fft:2048,cp:3,mode:0,fec:0}
+    ];
+    choices.sort((a,b)=>probeScore(b,{up:2,down:2,count:2}).bps-probeScore(a,{up:2,down:2,count:2}).bps);
+    const selected={};
+    for(const spec of choices) {
+      const pending=['upload','download'].filter(direction=>!selected[direction]);
+      const preliminary=await this.test(spec,2,pending.length===2?'both':pending[0]);
+      const ready=pending.filter(direction=>(direction==='upload'?preliminary.up:preliminary.down)===2);
+      if(!ready.length)continue;
+      // Failed final verification advances down the ladder; it never applies
+      // parameters based only on the two-packet screening result.
+      const verified=await this.test(spec,8,ready.length===2?'both':ready[0]);
+      for(const direction of ready)if((direction==='upload'?verified.up:verified.down)>=7)selected[direction]=probeScore(spec,verified,direction);
+      if(selected.upload&&selected.download)return this.result(selected,maxFrequency);
+    }
+    if(!this.ranked('upload').length||!this.ranked('download').length)throw new Error('没有频段通过双向测试，请调整设备距离或音量，或尝试细致协商。');
+    throw new Error('快速协商未通过双向复核，已保留原参数；可调整设备位置或尝试细致协商。');
+  }
+  async runDetailed(maxFrequency) {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
     const usable=[];
     for(const [low,top] of bands) {
       const high=Math.min(top,maxFrequency);if(high-low<1000)continue;
-      const result=await this.test({...base,low,high});if(result.quality>=2/3)usable.push([low,high]);
+      const result=await this.test({...base,low,high});if(Math.max(result.up,result.down)>=2)usable.push([low,high]);
     }
     if(!usable.length)throw new Error('没有频段通过双向测试，请调整设备距离或音量后重试。');
     // Try the union of overlapping usable bands as well, since a wider band can
@@ -59,37 +100,44 @@ class AutoNegotiator {
     for(const [low,high] of merged)await this.test({...base,low,high});
     // Refine two promising frequency bands, holding the remaining dimensions
     // fixed at each step. This is a bounded search, not a claim of global optimality.
-    const seeds=this.ranked().slice(0,2);
-    for(const seed of seeds) {
+    const seeds={upload:this.ranked('upload')[0],download:this.ranked('download')[0]};
+    if(!seeds.upload||!seeds.download)throw new Error('没有频段通过双向测试，请调整设备距离或音量后重试。');
+    for(const direction of ['upload','download']) {
+      const seed=seeds[direction];
       let best=seed;
       for(const [field,values] of [['mode',MODES.map((_,i)=>i)],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
         const origin=best.spec;
         for(const value of values) {
           const spec={...origin,[field]:value};
           try{customProfile(spec);}catch{continue;}
-          const result=await this.test(spec);
+          const result=probeScore(spec,await this.test(spec),direction);
           if(result.quality>=2/3&&result.bps>best.bps)best=result;
         }
       }
     }
-    const verified=[];
+    const selected={},verification=new Map();
     // Keep modulation diversity: three fast 64-QAM variants must not crowd out
     // 16-QAM/QPSK when longer trials expose a marginal high-order channel.
-    const modes=new Set(),finalists=this.ranked().filter(candidate=>{
-      if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;
-    }).slice(0,3);
-    for(const candidate of finalists) {
-      const check=await this.test(candidate.spec,8);
-      if(check.up>=7&&check.down>=7)verified.push(check);
+    for(const direction of ['upload','download']) {
+      const verified=[],modes=new Set(),finalists=this.ranked(direction).filter(candidate=>{
+        if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;
+      }).slice(0,3);
+      for(const candidate of finalists) {
+        const key=profileKey(candidate.spec);
+        if(!verification.has(key))verification.set(key,await this.test(candidate.spec,8));
+        const check=probeScore(candidate.spec,verification.get(key),direction);
+        if(check.quality>=7/8)verified.push(check);
+      }
+      // Always include a robust reference if fast candidates fail their longer trial.
+      if(!verified.length) {
+        const spec=seeds[direction].spec,key=profileKey(spec);
+        if(!verification.has(key))verification.set(key,await this.test(spec,8));
+        const check=probeScore(spec,verification.get(key),direction);
+        if(check.quality>=7/8)verified.push(check);
+      }
+      if(!verified.length)throw new Error('候选参数未通过最终双向复核，已保留原参数。请调整设备位置后重试。');
+      selected[direction]=verified.sort((a,b)=>b.bps-a.bps)[0];
     }
-    // Always include a robust reference if fast candidates fail their longer trial.
-    if(!verified.length) {
-      const check=await this.test(seeds[0].spec,8);
-      if(check.up>=7&&check.down>=7)verified.push(check);
-    }
-    if(!verified.length)throw new Error('候选参数未通过最终双向复核，已保留原参数。请调整设备位置后重试。');
-    const best=verified.sort((a,b)=>b.bps-a.bps)[0];
-    return {options:{spec:best.spec,window:best.window,adaptive:true},up:best.up,down:best.down,count:best.count,
-      estimatedKbps:best.bps/1000,tested:this.tested,maxFrequency};
+    return this.result(selected,maxFrequency);
   }
 }

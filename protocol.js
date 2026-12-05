@@ -3,7 +3,7 @@
 const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 6;
+const PROTOCOL_VERSION = 7;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -316,14 +316,13 @@ class SoundNode {
       }
       const probe=s.probe;
       if(!probe || m.params?.id!==probe.id)throw new Error('测试标识不匹配。');
-      if(m.method==='TUNE_UP_RESULT')return {data:{received:probe.seen.size}};
       if(m.method==='TUNE_DOWN') {
         if(!probe.task) {
           probe.sending=true;
-          probe.task=this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{})
+          probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{}))
             .finally(()=>{probe.sending=false;});
         }
-        await probe.task;return {data:{sent:true}};
+        await probe.task;return {data:{sent:true,received:probe.seen.size}};
       }
       throw new Error('不支持的协商请求。');
     }
@@ -408,19 +407,18 @@ class SoundNode {
       return output;
     } catch(error) {await this.cancel(error.message);throw error;}
   }
-  async probe(spec,count,session) {
+  async probe(spec,count,session,direction='both') {
     aborted(session.abort.signal);
-    const probe=createProbe({spec,count,id:randomId()});this.transport.assertSpec?.(probe.spec);
+    const probe=createProbe({spec,count,id:randomId(),direction});this.transport.assertSpec?.(probe.spec);
     session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false};this.profiles(session);
-    await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id},session);
-    await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
-    const up=await this.call('TUNE_UP_RESULT',{id:probe.id},session);
-    if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
-    await this.call('TUNE_DOWN',{id:probe.id},session,3,
+    await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id,direction},session);
+    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
+    const up=await this.call('TUNE_DOWN',{id:probe.id},session,3,
       timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_PROFILE,4));
+    if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
     return {up:up.received,down:probe.seen.size,count};
   }
-  async negotiate() {
+  async negotiate({thorough=false}={}) {
     if(this.role!=='client'||this.active)throw new Error('当前不能开始自动协商。');
     const s=this.newSession(sessionId(),{spec:CONTACT_SPEC,window:4,adaptive:false});s.op='tune';this.active=s;
     try {
@@ -428,8 +426,8 @@ class SoundNode {
       const remote=await this.call('TUNE_BEGIN',{},s);
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
-      const tuner=new AutoNegotiator((spec,count)=>this.probe(spec,count,s),text=>this.status(text),s.abort.signal);
-      const result=await tuner.run(maximum);
+      const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal);
+      const result=await tuner.run(maximum,thorough);
       await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
