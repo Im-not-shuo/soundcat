@@ -4,7 +4,7 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 13;
+const PROTOCOL_VERSION = 14;
 const HALF_WINDOWS = [4,8,16,32];
 // Survive client-node replacement on this page so a late close reply can still
 // recover a lost final acknowledgement. Refreshing the page clears this cache.

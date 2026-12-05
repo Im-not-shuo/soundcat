@@ -54,7 +54,7 @@ function sizeLabel(size){return size<1024?size+' B':size<1024*1024?(size/1024).t
 function options(){return validateTransferOptions({spec:{low:Number($('frequency-low').value),high:Number($('frequency-high').value),
   fft:Number($('fft').value),cp:Number($('cp').value),mode:Number($('mode').value),fec:Number($('fec').value)},
   duplex:transmissionMode==='full'?'full':'half',window:Number($('window').value),adaptive:$('adaptive').checked});}
-function summary(){try{const p=customProfile(options().spec);$('profile-summary').textContent='单包约 '+(p.frame/RATE).toFixed(2)+' 秒 · 满包约 '+(PAYLOAD*8*RATE/p.frame/1000).toFixed(2)+(transmissionMode==='full'?' kbps（不含 ACK 限速、补发）':' kbps（不含查询、补发）');}catch(error){$('profile-summary').textContent=error.message;}}
+function summary(){try{const p=customProfile(options().spec);$('profile-summary').textContent='每包最多 '+PAYLOAD+' 字节 · 单包约 '+(p.frame/RATE).toFixed(2)+' 秒 · 满包约 '+(PAYLOAD*8*RATE/p.frame/1000).toFixed(2)+(transmissionMode==='full'?' kbps（不含 ACK 限速、补发）':' kbps（不含查询、补发）');}catch(error){$('profile-summary').textContent=error.message;}}
 function showSettings(settings){
   $('frequency-low').value=settings.spec.low;$('frequency-high').value=settings.spec.high;
   for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];

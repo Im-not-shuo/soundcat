@@ -14,9 +14,12 @@ const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
 ];
 
-const PAYLOAD = 512;
+const PAYLOAD = 1024;
 const HEADER = 16;
 const PACKET = HEADER + PAYLOAD + 4;
+// Keep legacy WAV data and full control frames byte-compatible.
+const LEGACY_PAYLOAD = 512;
+const LEGACY_PACKET = HEADER + LEGACY_PAYLOAD + 4;
 const MAX_FILE = 0xffffffff; // Unsigned 32-bit file length on the wire.
 const MAX_NAME = 512;
 const FILE_HEADER = 10;
@@ -26,7 +29,7 @@ const CHUNKS_PER_WAV = 16;
 const MAX_WAV = 100 * 1024 * 1024;
 const MAGIC = 0x31544353; // SCT1, little endian
 const CONFIGURED_MAGIC = 0x32544353; // SCT2, little endian
-const STEPS = PACKET * 8 + 6;
+const STEPS = LEGACY_PACKET * 8 + 6;
 const CHIRP_SIZE = 1024;
 const GUARD = 768;
 const TRAILING = 1024;
@@ -39,7 +42,7 @@ const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
 const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT','ABORT_FIN','ABORT_ACK'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
-const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
+const CUSTOM_MAGIC = 0x35544353; // SCT5: 1024-byte payload, 24-bit packet index/count
 const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
 const REPORT_FRAME = 2;
@@ -112,7 +115,7 @@ function getProfile(band, size, cp, mode, fec) {
 
   const profile = {id, band, mode, fec, geometry, bitsPerCarrier, slots, dataSymbols, frameBits, interleave,
     legacy, trainingStart, frame,
-    packetBytes: PACKET, steps: STEPS, coding: fecPositions[fec],
+    packetBytes: LEGACY_PACKET, steps: STEPS, coding: fecPositions[fec],
     window: frame - TRAILING - geometry.lead};
   profiles.set(id, profile);
   return profile;
@@ -382,9 +385,10 @@ function dataMagic(profile) {
   return profile.custom ? CUSTOM_MAGIC : profile.legacy ? MAGIC : CONFIGURED_MAGIC;
 }
 
-function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
+function buildPacket(magic, id, index, count, block, packetBytes = magic===MAGIC||magic===CONFIGURED_MAGIC ? LEGACY_PACKET : PACKET) {
   const maximum=magic===CUSTOM_MAGIC?MAX_PACKETS:65535;
   if(!Number.isInteger(index)||index<0||index>maximum||!Number.isInteger(count)||count<1||count>maximum)throw new Error('分包编号超出协议范围。');
+  if(block.length>packetBytes-HEADER-4)throw new Error('数据超出单包容量。');
   const packet = new Uint8Array(packetBytes);
   const fields = view(packet);
   fields.setUint32(0, magic, true);
@@ -401,7 +405,7 @@ function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
 // Short v3 controls use u24 start/count, keeping the 256-packet bitmap.
 // The nine-bit received count uses header bytes 14/15; full v1 stays intact.
 function controlPacket(frame) {
-  const packetBytes = frame.short ? SHORT_PACKET : PACKET;
+  const packetBytes = frame.short ? SHORT_PACKET : LEGACY_PACKET;
   const body = new Uint8Array(packetBytes - HEADER - 4);
   if (!Number.isInteger(frame.size)||frame.size<1||frame.size > (body.length - CONTROL_HEAD) * 8||
     !Number.isInteger(frame.start)||frame.start<0||!Number.isInteger(frame.count)||frame.count<1||
@@ -476,7 +480,7 @@ function modulateFrame(packet, profile) {
 }
 
 function modulatePacket(block, id, index, count, profile = BASE_PROFILE) {
-  return modulateFrame(buildPacket(dataMagic(profile), id, index, count, block), profile);
+  return modulateFrame(buildPacket(dataMagic(profile), id, index, count, block, profile.packetBytes), profile);
 }
 
 function modulateControl(frame) {
@@ -745,12 +749,13 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
     const frame = parseControl(packet);
     return frame ? Object.assign(frame, {id, profile}) : null;
   }
-  if (profile.packetBytes !== PACKET || magic !== dataMagic(profile)) return null;
+  if (profile.packetBytes !== (profile.custom ? PACKET : LEGACY_PACKET) || magic !== dataMagic(profile)) return null;
+  const payload = profile.packetBytes - HEADER - 4;
   const index = fields.getUint16(8, true)+(magic===CUSTOM_MAGIC?packet[14]*65536:0);
   const count = fields.getUint16(10, true)+(magic===CUSTOM_MAGIC?packet[15]*65536:0);
   const length = fields.getUint16(12, true);
-  if (!count || count > MAX_PACKETS || index >= count || !length || length > PAYLOAD ||
-      (index < count - 1 && length !== PAYLOAD)) return null;
+  if (!count || count > (profile.custom ? MAX_PACKETS : 65535) || index >= count || !length || length > payload ||
+      (index < count - 1 && length !== payload)) return null;
   return {id, index, count, block: packet.subarray(HEADER, HEADER + length), profile};
 }
 
@@ -836,17 +841,18 @@ class FileAssembler {
   isComplete(id, count) { return this.completed.get(id) === count; }
   accept(packet) {
     if (this.isComplete(packet.id, packet.count)) return null;
+    const payload=packet.profile ? packet.profile.packetBytes-HEADER-4 : PAYLOAD;
     let transfer = this.transfers.get(packet.id);
     if (!transfer) {
       if (this.transfers.size === 4) this.transfers.delete(this.transfers.keys().next().value);
       transfer = {
-        blocks: new Map(), count: packet.count,
+        blocks: new Map(), count: packet.count, payload,
         chunkPackets: new Uint8Array(Math.ceil(packet.count / PACKETS_PER_CHUNK)),
         completeChunks: 0
       };
       this.transfers.set(packet.id, transfer);
     }
-    if (transfer.count !== packet.count) return null;
+    if (transfer.count !== packet.count || transfer.payload !== payload) return null;
     const chunk = Math.floor(packet.index / PACKETS_PER_CHUNK);
     const needed = Math.min(PACKETS_PER_CHUNK, transfer.count - chunk * PACKETS_PER_CHUNK);
     if (!transfer.blocks.has(packet.index)) {
@@ -859,10 +865,10 @@ class FileAssembler {
     };
     if (result.received !== result.total) return result;
     const last = transfer.blocks.get(transfer.count - 1);
-    const recordLength=(transfer.count-1)*PAYLOAD+last.length;
+    const recordLength=(transfer.count-1)*payload+last.length;
     if (recordLength < FILE_HEADER) throw new Error('文件头不完整。');
     const prefix=new Uint8Array(Math.min(FILE_HEADER+MAX_NAME,recordLength));
-    for(let i=0;i*PAYLOAD<prefix.length;i++)prefix.set(transfer.blocks.get(i).subarray(0,prefix.length-i*PAYLOAD),i*PAYLOAD);
+    for(let i=0;i*payload<prefix.length;i++)prefix.set(transfer.blocks.get(i).subarray(0,prefix.length-i*payload),i*payload);
     const fields = view(prefix);
     const nameLength = fields.getUint16(0, true);
     const size = fields.getUint32(2, true);
@@ -870,7 +876,7 @@ class FileAssembler {
     if (nameLength > MAX_NAME || size > MAX_FILE || start + size !== recordLength)throw new Error('文件校验失败。');
     const parts=[];let checksum=0;
     for(let i=0;i<transfer.count;i++) {
-      const part=transfer.blocks.get(i).subarray(Math.max(0,start-i*PAYLOAD));
+      const part=transfer.blocks.get(i).subarray(Math.max(0,start-i*payload));
       if(part.length){checksum=crc32(part,checksum);parts.push(part);}
     }
     if(fields.getUint32(6,true)!==checksum)throw new Error('文件校验失败。');

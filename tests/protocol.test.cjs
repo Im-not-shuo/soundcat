@@ -4,7 +4,7 @@ const fs=require('node:fs');const path=require('node:path');const vm=require('no
 function environment(){
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,console,setTimeout,clearTimeout,Blob});
  for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
- const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,TUNE_TIMING,TUNE_DATA_TIMING,tunePacket,parseTunePacket,createProbe,acceptProbe,AutoNegotiator,readRecordBlock,prepareFile,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
+ const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,TUNE_TIMING,TUNE_DATA_TIMING,tunePacket,parseTunePacket,createProbe,acceptProbe,AutoNegotiator,readRecordBlock,prepareFile,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE,PAYLOAD})',context);
  return {api,context};
 }
 class TestFiles{
@@ -63,7 +63,7 @@ test('server remains silent until a client asks and returns complete files list'
  assert.ok(b.log.filter(x=>x.kind==='rpc').every(x=>x.profile.spec.low===2000&&x.profile.spec.high===10000));
 });
 test('client downloads selected files file with negotiated arbitrary frequency',async t=>{
- const {files,client,b}=await pair(t);const bytes=Uint8Array.from({length:40000},(_,i)=>i%251);files.files.set('folder/selected.bin',bytes);
+ const {files,client,b}=await pair(t);const bytes=Uint8Array.from({length:80000},(_,i)=>i%251);files.files.set('folder/selected.bin',bytes);
  const result=await client.transact('get',options,'folder/selected.bin');
  assert.deepEqual(Uint8Array.from(result.content),bytes);assert.equal(result.name,'selected.bin');
  assert.ok(b.log.filter(x=>x.kind==='data').every(x=>x.profile.spec.low===2500&&x.profile.spec.high===6500));
@@ -88,14 +88,14 @@ test('lost request response and packet report are retried without duplicate writ
 });
 test('repeated packet loss is selectively repaired with robust fallback parameters',async t=>{
  let losses=2;const {files,client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
- const bytes=Uint8Array.from({length:40000},(_,i)=>i&255);await client.transact('put',options,file('loss.bin',bytes));
+ const bytes=Uint8Array.from({length:80000},(_,i)=>i&255);await client.transact('put',options,file('loss.bin',bytes));
  assert.deepEqual(files.uploads.get('loss.bin'),bytes);
  assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===5).length,3);
  assert.ok(a.log.some(x=>x.kind==='data'&&x.profile.mode===0));
 });
 test('missing packets are repaired beyond the old limit before any next-window data is sent',async t=>{
  let losses=260;const {files,client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
- await client.transact('put',{...options,adaptive:false},file('repair.bin',new Uint8Array(40000)));
+ await client.transact('put',{...options,adaptive:false},file('repair.bin',new Uint8Array(80000)));
  assert.equal(files.writes,1);assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===5).length,261);
  const next=a.log.findIndex(x=>x.kind==='data'&&x.index===64);
  assert.equal(a.log.slice(0,next).filter(x=>x.kind==='data'&&x.index===5).length,261);
@@ -103,7 +103,7 @@ test('missing packets are repaired beyond the old limit before any next-window d
 });
 test('many repairs retain the strongest fallback instead of overflowing the retry counter',async t=>{
  let losses=260;const {client,a}=await pair(t,{dropData:i=>i===5&&losses-->0});
- await client.transact('put',options,file('fallback.bin',new Uint8Array(5000)));
+ await client.transact('put',options,file('fallback.bin',new Uint8Array(10000)));
  const repairs=a.log.filter(x=>x.kind==='data'&&x.index===5).slice(2);
  assert.equal(repairs.length,259);
  assert.ok(repairs.every(x=>JSON.stringify(x.profile.spec)===JSON.stringify(repairs[0].profile.spec)));
@@ -121,7 +121,7 @@ for(const op of ['put','get'])test(op+' pauses at the current window throughout 
   if(dropped===2)vm.runInContext('Date.now=()=>9000000000000',context);
   return dropped++<6;
  };
- const bytes=Uint8Array.from({length:40000},(_,i)=>i%251);files.files.set('outage.bin',bytes);
+ const bytes=Uint8Array.from({length:80000},(_,i)=>i%251);files.files.set('outage.bin',bytes);
  const result=await client.transact(op,{...options,adaptive:false},op==='put'?file('outage.bin',bytes):'outage.bin');
  assert.deepEqual(op==='put'?files.uploads.get('outage.bin'):Uint8Array.from(result.content),bytes);
  assert.equal(dropped,7);
@@ -137,14 +137,14 @@ test('an outage remains cancellable during the pause between repeated queries',a
  let waiting;
  const notified=new Promise(resolve=>{waiting=resolve;});
  client.onStatus=text=>{if(text.includes('持续重试当前窗口'))waiting();};
- const result=assert.rejects(client.transact('put',options,file('cancel-outage.bin',new Uint8Array(40000))),/取消/);
+ const result=assert.rejects(client.transact('put',options,file('cancel-outage.bin',new Uint8Array(80000))),/取消/);
  await notified;await client.cancel();await result;
  assert.equal(a.log.some(x=>x.kind==='data'&&x.index>=64),false);
  assert.equal(files.writes,0);assert.equal(client.active,null);assert.equal(server.active,null);
 });
 test('server cancellation stops repeated download queries without sending the next window',async t=>{
  const {client,server,files,a,b}=await pair(t,{dropControl:()=>true});
- files.files.set('cancel.bin',new Uint8Array(40000));server.retryDelay=10000;
+ files.files.set('cancel.bin',new Uint8Array(80000));server.retryDelay=10000;
  let waiting;const notified=new Promise(resolve=>{waiting=resolve;});
  server.onStatus=text=>{if(text.includes('持续重试当前窗口'))waiting();};
  const result=assert.rejects(client.transact('get',options,'cancel.bin'),/取消/);
@@ -327,10 +327,10 @@ test('a tuning setup timeout identifies the failed stage instead of implying clo
 });
 test('tuning accepts only unique valid probe contents for the active profile and id',()=>{
  const {api}=environment(),p=api.createProbe({spec:api.CONTACT_SPEC,id:4,count:3});
- const packet={id:4,count:3,index:0,block:p.record.slice(0,512),profile:api.customProfile(api.CONTACT_SPEC)};
+ const packet={id:4,count:3,index:0,block:p.record.slice(0,api.PAYLOAD),profile:api.customProfile(api.CONTACT_SPEC)};
  api.acceptProbe(p,{...packet,id:5});api.acceptProbe(p,{...packet,index:-1});
  api.acceptProbe(p,{...packet,profile:api.customProfile({...api.CONTACT_SPEC,high:8000})});
- api.acceptProbe(p,{...packet,block:new Uint8Array(512)});assert.equal(p.seen.size,0);
+ api.acceptProbe(p,{...packet,block:new Uint8Array(api.PAYLOAD)});assert.equal(p.seen.size,0);
  api.acceptProbe(p,packet);api.acceptProbe(p,packet);assert.equal(p.seen.size,1);
  assert.throws(()=>api.createProbe({spec:api.CONTACT_SPEC,id:4,count:1000}));
 });
@@ -354,7 +354,7 @@ for(const mode of [4,5,6,7,8])test('QAM mode '+mode+' uploads and downloads thro
 });
 for(const mode of [4,5,6,7,8])test('QAM mode '+mode+' progressively falls back to BPSK without skipping missing packets',async t=>{
  const {client,files,a}=await pair(t,{dropData:(index,profile)=>index===5&&profile.mode!==0});
- const bytes=Uint8Array.from({length:40000},(_,i)=>i%241);
+ const bytes=Uint8Array.from({length:80000},(_,i)=>i%241);
  await client.transact('put',{...options,spec:{...options.spec,mode,fec:3}},file('fallback-qam.bin',bytes));
  assert.deepEqual(files.uploads.get('fallback-qam.bin'),bytes);
  const attempts=a.log.filter(x=>x.kind==='data'&&x.index===5);
@@ -455,7 +455,7 @@ test('simplex transfers a verified file through waveforms without microphone or 
 });
 test('simplex missing-block feedback repairs only requested blocks and rejects another file',async t=>{
  const {a,b,sender,received,feedback}=await simplexPair(t,{dropData:index=>index===18});
- const bytes=Uint8Array.from({length:20000},(_,i)=>i%251),source=file('repair.bin',bytes);
+ const bytes=Uint8Array.from({length:40000},(_,i)=>i%251),source=file('repair.bin',bytes);
  await sender.send(source,options.spec);assert.equal(received.length,0);assert.match(feedback(),/^SC1-[0-9A-F]{8}:2$/);
  const code=feedback();a.log=[];a.options.dropData=()=>false;
  await assert.rejects(sender.send(file('wrong.bin',bytes),options.spec,code),/不匹配/);
@@ -529,7 +529,7 @@ for(const op of ['put','get'])test(op+' keeps 16-block windows despite frequent 
  const senderOptions={dropData:index=>{if(index%19===0&&!lost.has(index)){lost.add(index);return true;}return false;}};
  const receiverOptions={dropControl:frame=>['report','complete'].includes(frame.kind)&&lostReplies-->0};
  const {client,files,a,b}=await pair(t,op==='put'?senderOptions:receiverOptions,op==='put'?receiverOptions:senderOptions);
- const bytes=Uint8Array.from({length:300000},(_,i)=>i%251);files.files.set('large-window.bin',bytes);
+ const bytes=Uint8Array.from({length:600000},(_,i)=>i%251);files.files.set('large-window.bin',bytes);
  const result=await client.transact(op,{...options,window:16},op==='put'?file('large-window.bin',bytes):'large-window.bin');
  assert.deepEqual(op==='put'?files.uploads.get('large-window.bin'):Uint8Array.from(result.content),bytes);
  const log=(op==='put'?a:b).log,polls=log.filter(x=>x.kind==='poll');
@@ -541,7 +541,7 @@ for(const op of ['put','get'])test(op+' keeps 16-block windows despite frequent 
  for(const index of [...lost].filter(i=>i<256))assert.equal(log.slice(0,next).filter(x=>x.kind==='data'&&x.index===index).length,2);
 });
 test('manual small windows grow only when adaptation is enabled',async t=>{
- const {client,a}=await pair(t);const source=file('window.bin',new Uint8Array(200000));
+ const {client,a}=await pair(t);const source=file('window.bin',new Uint8Array(400000));
  for(const adaptive of [false,true]){
   a.log=[];await client.transact('put',{...options,window:4,adaptive},source);
   const sizes=a.log.filter(x=>x.kind==='poll').map(x=>x.frame.size);
@@ -585,13 +585,13 @@ test('native file preparation reads bounded slices and remains cancellable',asyn
  const record=await api.prepareFile(source,source.name,new AbortController().signal);
  assert.ok(reads.length>=9);assert.ok(reads.every(n=>n<=1024*1024));
  assert.equal(record.length,10+new TextEncoder().encode(source.name).length+bytes.length);
- assert.equal((await record.readBlock(0)).length,512);
+ assert.equal((await record.readBlock(0)).length,api.PAYLOAD);
  const abort=new AbortController();source.slice=(start,end)=>{abort.abort();return slice(start,end);};
  await assert.rejects(api.prepareFile(source,source.name,abort.signal),/取消/);
 });
-test('upload and download above 32 MiB repair high packet indexes and retain large receipts as blobs',async t=>{
+test('upload and download above 64 MiB repair high packet indexes and retain large receipts as blobs',async t=>{
  let lost=false;const {client,files,a,b}=await pair(t,{dropData:i=>i===65536&&!lost&&(lost=true)});
- const bytes=Uint8Array.from({length:33*1024*1024+7},(_,i)=>i%251),source=blobFile('large.bin',bytes);
+ const bytes=Uint8Array.from({length:65*1024*1024+7},(_,i)=>i%251),source=blobFile('large.bin',bytes);
  let saved;
  files.receive=async(name,content)=>{assert.ok(content instanceof Blob);saved=content;return {received:name,size:content.size};};
  source.arrayBuffer=()=>{throw new Error('whole-file reads are forbidden');};
@@ -604,7 +604,7 @@ test('upload and download above 32 MiB repair high packet indexes and retain lar
  assert.ok(b.log.some(x=>x.kind==='data'&&x.index>65535));
 });
 test('simplex can send a native file above 8 MiB and repair it using its stable feedback code',async t=>{
- const {sender,receiver,a,received,feedback}=await simplexPair(t,{dropData:i=>i===17000});
+ const {sender,receiver,a,received,feedback}=await simplexPair(t,{dropData:i=>i===8500});
  const source=blobFile('large-single.bin',new Uint8Array(9*1024*1024+3));source.arrayBuffer=()=>{throw new Error('whole-file reads are forbidden');};
  await sender.send(source,options.spec);assert.equal(received.length,0);const code=feedback();assert.match(code,/^SC1-/);
  a.options.dropData=()=>false;await sender.send(source,options.spec,code);
@@ -797,7 +797,7 @@ for(const [c,s] of [['full','half'],['half','full']])test('mismatched '+c+'/'+s+
 test('full duplex rejects an invalid whole-file CRC without acknowledging completion',async t=>{
  const {client,files,a,b}=await fullPair(t);const deliver=a.deliver.bind(a);
  a.deliver=p=>{if(p.block&&!p.message&&!p.control&&p.index===1){p={...p,block:Uint8Array.from(p.block)};p.block[0]^=1;}deliver(p);};
- await assert.rejects(client.transact('put',options,file('corrupt.bin',new Uint8Array(800))),/校验或保存失败/);
+ await assert.rejects(client.transact('put',options,file('corrupt.bin',new Uint8Array(1600))),/校验或保存失败/);
  assert.equal(files.writes,0);assert.ok(b.log.some(x=>x.kind==='reject'));assert.equal(b.log.some(x=>x.kind==='complete'),false);
 });
 test('full duplex download CLOSE recovers a lost final ACK and stops the sender',async t=>{
@@ -1010,7 +1010,7 @@ for(const duplex of ['half','full'])for(const op of ['put','get'])test(duplex+' 
  const {client,server,files,a,b}=await pair(t,{duplex},{duplex}),sender=op==='put'?a:b,seen=new Map(),statuses=[];
  (op==='put'?client:server).onStatus=text=>statuses.push(text);
  sender.options.dropData=index=>{const n=seen.get(index)||0;seen.set(index,n+1);return n===0&&index<160;};
- const bytes=Uint8Array.from({length:600*512},(_,i)=>i%251),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ const bytes=Uint8Array.from({length:600*1024},(_,i)=>i%251),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
  files.files.set('changing.bin',bytes);
  const result=await client.transact(op,settings,op==='put'?file('changing.bin',bytes):'changing.bin');
  assert.deepEqual(op==='put'?files.uploads.get('changing.bin'):Uint8Array.from(result.content),bytes);
@@ -1030,13 +1030,13 @@ for(const duplex of ['half','full'])for(const op of ['put','get'])test(duplex+' 
 for(const duplex of ['half','full'])test(duplex+' disabled adaptation holds new packets and repairs at the chosen rate despite sustained loss',async t=>{
  const {client,files,a}=await pair(t,{duplex},{duplex}),seen=new Set();
  a.options.dropData=index=>{if(index<80&&!seen.has(index)){seen.add(index);return true;}return false;};
- const bytes=new Uint8Array(200*512),settings={...options,adaptive:false,spec:{...options.spec,mode:7,cp:4,fec:3}};
+ const bytes=new Uint8Array(200*1024),settings={...options,adaptive:false,spec:{...options.spec,mode:7,cp:4,fec:3}};
  await client.transact('put',settings,file('fixed.bin',bytes));assert.deepEqual(files.uploads.get('fixed.bin'),bytes);
  assert.ok(a.log.filter(x=>x.kind==='data').every(x=>JSON.stringify(x.profile.spec)===JSON.stringify(settings.spec)));
 });
 for(const duplex of ['half','full'])test(duplex+' many repairs of one packet do not masquerade as widespread packet loss',async t=>{
  let losses=40;const {client,files,a}=await pair(t,{duplex,dropData:index=>index===5&&losses-->0},{duplex});
- const bytes=new Uint8Array(100*512),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ const bytes=new Uint8Array(100*1024),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
  await client.transact('put',settings,file('isolated.bin',bytes));assert.deepEqual(files.uploads.get('isolated.bin'),bytes);
  const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
  assert.ok([...first.values()].every(mode=>mode===8));assert.ok(a.log.some(x=>x.kind==='data'&&x.index===5&&x.profile.mode===0));
@@ -1044,7 +1044,7 @@ for(const duplex of ['half','full'])test(duplex+' many repairs of one packet do 
 for(const duplex of ['half','full'])test(duplex+' adaptive new-packet rate changes and recovery decode through actual waveforms',async t=>{
  const {client,files,a}=await pair(t,{duplex,wave:true},{duplex,wave:true}),seen=new Set();
  a.options.dropData=index=>{if(index<64&&!seen.has(index)){seen.add(index);return true;}return false;};
- const bytes=Uint8Array.from({length:240*512},(_,i)=>i%251),settings={...options,spec:{low:2000,high:22000,fft:512,cp:5,mode:5,fec:3}};
+ const bytes=Uint8Array.from({length:240*1024},(_,i)=>i%251),settings={...options,spec:{low:2000,high:22000,fft:512,cp:5,mode:5,fec:3}};
  await client.transact('put',settings,file('rate-wave.bin',bytes));assert.deepEqual(files.uploads.get('rate-wave.bin'),bytes);
  const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
  assert.equal(first.get(0),5);assert.ok([...first.values()].includes(4));assert.equal(first.get(239),5);
@@ -1054,7 +1054,7 @@ test('full duplex lost ACKs count once per original packet and recovery can rest
  const lost=new Set(),{client,files,a}=await pair(t,{duplex:'full'},{duplex:'full',dropControl:frame=>{
   if(frame.kind==='ack'&&frame.start<64&&!lost.has(frame.start)){lost.add(frame.start);return true;}return false;
  }});
- const bytes=new Uint8Array(240*512),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ const bytes=new Uint8Array(240*1024),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
  await client.transact('put',settings,file('ack-rate.bin',bytes));assert.deepEqual(files.uploads.get('ack-rate.bin'),bytes);
  const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
  assert.equal(lost.size,64);assert.ok([...first.values()].includes(7));assert.equal(first.get(239),8);
@@ -1062,7 +1062,7 @@ test('full duplex lost ACKs count once per original packet and recovery can rest
 test('a new transfer starts at its original ceiling after an earlier session had downgraded',async t=>{
  const seen=new Set(),{client,a}=await pair(t,{dropData:index=>{if(!seen.has(index)){seen.add(index);return true;}return false;}});
  const settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
- await client.transact('put',settings,file('bad-link.bin',new Uint8Array(128*512)));
+ await client.transact('put',settings,file('bad-link.bin',new Uint8Array(128*1024)));
  assert.ok(a.log.some(x=>x.kind==='data'&&x.index===64&&x.profile.mode===7));
  a.options.dropData=null;a.log=[];
  await client.transact('put',settings,file('fresh.bin',Uint8Array.of(1)));
@@ -1084,7 +1084,7 @@ for(const op of ['put','get'])test(op+' sends 512 packets before querying and re
    lostReplies++;assert.equal(sender.log.some(x=>x.kind==='data'&&x.index===512),false);return true;
   }return false;
  };
- const bytes=Uint8Array.from({length:700*512},(_,i)=>i%251),settings={...options,window:32,adaptive:false};
+ const bytes=Uint8Array.from({length:700*1024},(_,i)=>i%251),settings={...options,window:32,adaptive:false};
  files.files.set('window32.bin',bytes);
  const result=await client.transact(op,settings,op==='put'?file('window32.bin',bytes):'window32.bin');
  assert.deepEqual(op==='put'?files.uploads.get('window32.bin'):Uint8Array.from(result.content),bytes);
@@ -1097,7 +1097,7 @@ for(const op of ['put','get'])test(op+' sends 512 packets before querying and re
  for(const [index,count] of counts)assert.equal(count,missing.has(index)?2:1);
 });
 test('clean half-duplex windows grow from four blocks to 32 blocks and stop growing there',async t=>{
- const {client,a}=await pair(t);await client.transact('put',{...options,window:4},file('growth32.bin',new Uint8Array(2200*512)));
+ const {client,a}=await pair(t);await client.transact('put',{...options,window:4},file('growth32.bin',new Uint8Array(2200*1024)));
  const batches=[];let data=0;
  for(const entry of a.log){if(entry.kind==='data')data++;else if(entry.kind==='poll'&&data){batches.push(data);data=0;}}
  assert.deepEqual(batches.slice(0,8),[64,64,128,128,256,256,512,512]);
@@ -1106,9 +1106,29 @@ test('clean half-duplex windows grow from four blocks to 32 blocks and stop grow
 test('32-block windows retain short control framing through actual waveforms',async t=>{
  const {client,files,a}=await pair(t,{wave:true},{wave:true});let lost=false;
  a.options.dropData=index=>index===511&&!lost&&(lost=true);
- const bytes=Uint8Array.from({length:600*512},(_,i)=>i%251);
+ const bytes=Uint8Array.from({length:600*1024},(_,i)=>i%251);
  await client.transact('put',{...options,window:32,adaptive:false,spec:{low:2000,high:22000,fft:512,cp:5,mode:5,fec:3}},file('wave32.bin',bytes));
  assert.deepEqual(files.uploads.get('wave32.bin'),bytes);assert.equal(lost,true);
  const polls=a.log.filter(x=>x.kind==='poll');assert.ok(polls.some(x=>x.frame.start===256));
  assert.ok(polls.every(x=>x.frame.short&&x.frame.size<=256));
+});
+
+for(const duplex of ['half','full'])test(duplex+' uploads and downloads across 1024-byte packet boundaries with maximum-length filenames',async t=>{
+ const {api,client,files,a,b}=await pair(t,{duplex},{duplex}),name='x'.repeat(512);
+ assert.equal(api.PAYLOAD,1024);
+ for(const recordLength of [1023,1024,1025,2048,2049]) {
+  const bytes=Uint8Array.from({length:recordLength-522},(_,i)=>i%251),count=Math.ceil(recordLength/1024);
+  a.log=[];b.log=[];files.files.set(name,bytes);
+  await client.transact('put',{...options,adaptive:false},file(name,bytes));
+  assert.deepEqual(files.uploads.get(name),bytes);
+  const result=await client.transact('get',{...options,adaptive:false},name);
+  assert.deepEqual(Uint8Array.from(result.content),bytes);
+  for(const transport of [a,b]) {
+   const data=transport.log.filter(x=>x.kind==='data');
+   assert.deepEqual(data.map(x=>x.index),Array.from({length:count},(_,i)=>i));
+   assert.ok(data.every(x=>x.profile.packetBytes===1044));
+   assert.ok(transport.log.filter(x=>x.kind==='rpc').every(x=>[64,192].includes(x.profile.packetBytes)));
+   assert.ok(transport.log.filter(x=>['ack','poll','report','complete'].includes(x.kind)).every(x=>x.profile.packetBytes===64));
+  }
+ }
 });

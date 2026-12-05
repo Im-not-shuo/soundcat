@@ -49,12 +49,43 @@ test('supported legacy modulation modes and FEC rates still decode data', () => 
   const a = app();
   for (const mode of [0,2]) for (let fec = 0; fec < 4; fec++) {
     assert.equal(a.run(`(() => {
-      const bytes = Uint8Array.from({length: PAYLOAD}, (_, i) => (i * 17) & 255);
+      const bytes = Uint8Array.from({length: LEGACY_PAYLOAD}, (_, i) => (i * 17) & 255);
       const profile = getProfile(1, 1, 3, ${mode}, ${fec});
       const packet = demodulatePacket(modulatePacket(bytes, 123, 0, 1, profile), 0);
       return packet?.block.every((b, i) => b === bytes[i]);
     })()`), true, `mode=${mode}, fec=${fec}`);
   }
+});
+
+test('legacy 512-byte frames and new 1024-byte frames reassemble files independently',()=>{
+ const a=app();
+ assert.equal(a.run(`(()=>{
+  const bytes=Uint8Array.from({length:1600},(_,i)=>i%251),name='x'.repeat(512),record=makeFileRecord(name,bytes);
+  const custom=customProfile({low:2000,high:10000,fft:1024,cp:3,mode:5,fec:3});
+  for(const profile of [BASE_PROFILE,custom]) {
+   const payload=profile.packetBytes-HEADER-4,count=Math.ceil(record.length/payload),assembler=new FileAssembler();let result;
+   for(let index=count-1;index>=0;index--) {
+    const block=record.subarray(index*payload,(index+1)*payload);
+    const packet=demodulatePacket(modulatePacket(block,17,index,count,profile),0,profile);
+    if(!packet)return false;
+    result=assembler.accept(packet);
+   }
+   if(result.name!==name||result.content.length!==bytes.length||!result.content.every((x,i)=>x===bytes[i]))return false;
+  }
+  return BASE_PROFILE.packetBytes===532&&custom.packetBytes===1044;
+ })()`),true);
+});
+
+test('new data framing rejects oversized payloads and the old custom magic',()=>{
+ const a=app();
+ assert.throws(()=>a.run('buildPacket(CUSTOM_MAGIC,1,0,1,new Uint8Array(1025))'),/容量/);
+ assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:1024,cp:3,mode:5,fec:3});
+  const packet=buildPacket(CUSTOM_MAGIC,1,0,1,new Uint8Array(PAYLOAD));
+  view(packet).setUint32(0,0x34544353,true);
+  view(packet).setUint32(packet.length-4,crc32(packet.subarray(0,packet.length-4)),true);
+  return demodulatePacket(modulateFrame(packet,p),0,p);
+ })()`),null);
 });
 
 test('removed mode IDs are rejected by profiles and negotiation frames', () => {
@@ -136,7 +167,7 @@ test('old v1 controls without capability flags still decode', () => {
   const a = app();
   assert.deepEqual(Array.from(a.run(`(() => {
     const packet = controlPacket({kind:'report',id:9,seq:3,start:0,size:64,count:64,bitmap:new Uint8Array(8)});
-    packet[14]=0; view(packet).setUint32(PACKET-4,crc32(packet.subarray(0,PACKET-4)),true);
+    packet[14]=0; view(packet).setUint32(packet.length-4,crc32(packet.subarray(0,packet.length-4)),true);
     const result = demodulatePacket(modulateFrame(packet,CONTROL_PROFILE),0);
     return [result.kind, result.supportsShort, result.short];
   })()`)), ['report',false,false]);
@@ -160,7 +191,7 @@ test('custom frequency bands and every modulation/FEC combination decode',()=>{
  const a=app();
  for(const [low,high] of [[1800,3600],[3125,9375],[16000,22000]])for(const mode of [0,2,4,5,6,7,8])for(let fec=0;fec<4;fec++){
   assert.equal(a.run(`(()=>{const p=customProfile({low:${low},high:${high},fft:2048,cp:3,mode:${mode},fec:${fec}});
-   const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255);
+   const block=Uint8Array.from({length:PAYLOAD},(_,i)=>(i*19)&255);
    const packet=demodulatePacket(modulatePacket(block,22,0,1,p),0,p);
    return packet?.block.every((b,i)=>b===block[i]);})()`),true,`${low}-${high} mode${mode} fec${fec}`);
  }
@@ -201,7 +232,7 @@ test('parallel bootstrap and negotiated decoders handle alternating full, short 
   const short=customProfile(contact.spec,true),data=customProfile({low:2500,high:6500,fft:1024,cp:3,mode:2,fec:0});
   const fallback=customProfile({...data.spec,mode:0});
   const waves=[modulateFrame(rpcPackets({v:6,type:'request'})[0],contact),
-    modulatePacket(new Uint8Array(512),55,0,3,data),modulatePacket(new Uint8Array(512),55,1,3,data),
+    modulatePacket(new Uint8Array(PAYLOAD),55,0,3,data),modulatePacket(new Uint8Array(PAYLOAD),55,1,3,data),
     modulatePacket(Uint8Array.of(42),55,2,3,fallback),
     modulateFrame(controlPacket({kind:'poll',short:true,id:55,seq:7,start:0,size:3,count:3,bitmap:Uint8Array.of(224)}),short)];
   const all=new Float32Array(waves.reduce((sum,w)=>sum+w.length+24000,0));let at=0;
@@ -216,7 +247,7 @@ test('QAM equalization tolerates frequency-selective echoes, attenuation, gain d
  const a=app();
  for(const mode of [4,5,6,7,8])for(const size of [512,1024,2048,4096])assert.equal(a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:${size},cp:1,mode:${mode},fec:0});
-  const random=sequence(199),bytes=Uint8Array.from({length:512},()=>random()&255),wave=modulatePacket(bytes,8,0,1,p),g=p.geometry;
+  const random=sequence(199),bytes=Uint8Array.from({length:PAYLOAD},()=>random()&255),wave=modulatePacket(bytes,8,0,1,p),g=p.geometry;
   // Change gain after training, independently for each payload OFDM symbol.
   for(let i=0;i<p.dataSymbols;i++){
    const gain=.6+.25*Math.sin(i),from=p.trainingStart+(i+2)*g.symbol;
@@ -257,7 +288,7 @@ test('streaming receivers decode all QAM fallback stages alongside the fixed con
   const contact=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0}),short=customProfile(contact.spec,true);
   const data=transferProfiles({low:3000,high:14000,fft:1024,cp:0,mode:8,fec:3},true);
   const waves=[modulateFrame(rpcPackets({v:6,type:'request'})[0],contact),
-   ...data.map((p,i)=>modulatePacket(new Uint8Array(512).fill(42),99,i,data.length,p)),
+   ...data.map((p,i)=>modulatePacket(new Uint8Array(PAYLOAD).fill(42),99,i,data.length,p)),
    modulateFrame(controlPacket({kind:'poll',short:true,id:99,seq:1,start:0,size:data.length,count:data.length,bitmap:new Uint8Array(1)}),short)];
   const all=new Float32Array(waves.reduce((sum,w)=>sum+w.length+24000,0));let at=0;
   for(const wave of waves){all.set(wave,at);at+=wave.length+24000;}
@@ -327,8 +358,8 @@ test('streaming short receiver distinguishes binary tuning messages from packet 
 test('extended data and 256-packet feedback preserve indexes across 16-bit and 4-GiB boundaries',()=>{
  const a=app();assert.equal(a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:1024,cp:3,mode:6,fec:0}),short=customProfile(p.spec,true);
-  for(const index of [65535,65536,8388608,MAX_PACKETS-1]){
-   const block=new Uint8Array(512).fill(42),decoded=demodulatePacket(modulatePacket(block,7,index,MAX_PACKETS,p),0,p);
+  for(const index of [65535,65536,4194304,MAX_PACKETS-1]){
+   const block=new Uint8Array(PAYLOAD).fill(42),decoded=demodulatePacket(modulatePacket(block,7,index,MAX_PACKETS,p),0,p);
    if(decoded?.index!==index||decoded.count!==MAX_PACKETS||!decoded.block.every(x=>x===42))return false;
   }
   for(const start of [65530,65536,MAX_PACKETS-256])for(const received of [0,255,256]){
@@ -392,7 +423,7 @@ for(const cp of [4,5])test('short prefix '+cp+' decodes all FFT sizes and modes 
  for(const fft of [512,1024,2048,4096])for(const mode of [0,2,4,5,6,7,8])for(const fec of [0,3]) {
   const result=a.run(`(()=>{
    const p=customProfile({low:2000,high:10000,fft:${fft},cp:${cp},mode:${mode},fec:${fec}});
-   const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255),wave=modulatePacket(block,123,0,1,p);
+   const block=Uint8Array.from({length:PAYLOAD},(_,i)=>(i*19)&255),wave=modulatePacket(block,123,0,1,p);
    const samples=new Float32Array(wave.length+4096);samples.set(wave,1037);
    const found=[],receiver=new Receiver(packet=>{found.push(packet);return false;},p);
    for(let i=0;i<samples.length;i+=337)receiver.push(samples.subarray(i,i+337));
