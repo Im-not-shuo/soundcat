@@ -7,7 +7,6 @@ let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download',directionSettings={};
 const duplexSettings={half:directionSettings,full:{}};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
-let receiverNoiseProfile=null;
 let estimateTimer=null;
 let pageLeaving=false;
 const screenAwake=new ScreenAwake({onChange:showAwake});
@@ -35,12 +34,10 @@ function recoverActivity(){
 }
 function filterOptions(){return validateHighpass({mode:$('highpass-mode').value,frequency:Number($('highpass-frequency').value)});}
 function showFilter(state) {
-  const label=state.mode==='off'?'高通已关闭':(state.mode==='auto'?'自动高通':'手动高通')+' · '+
+  const label=state.mode==='off'?'高通已关闭':'手动高通'+' · '+
     (state.cutoff?state.cutoff+' Hz':'旁路')+(state.active?'':'（未监听）');
-  $('highpass-status').textContent=label+(state.limited?' · 为保护当前 '+state.low+' Hz 起始频带，已降低截止频率':'')+
-    (state.mode==='auto'?(state.noiseProfile?' · 静默测量：低频峰值 '+state.noiseProfile.peakHz+' Hz / '+state.noiseProfile.peakDb+' dBFS':' · 尚未测量噪声，自动协商时将先静默测量'):'');
+  $('highpass-status').textContent=label+(state.limited?' · 为保护当前 '+state.low+' Hz 起始频带，已降低截止频率':'');
 }
-function filterChanged(state){if(state.active)receiverNoiseProfile=state.noiseProfile;showFilter(state);}
 function showEstimate(value){
   clearInterval(estimateTimer);estimateTimer=null;
   const output=$('time-estimate');output.hidden=!value;
@@ -108,16 +105,16 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
   node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
-  simplex.transport.setNoiseProfile(receiverNoiseProfile);return simplex;
+  return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
@@ -184,7 +181,7 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
       return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
         ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
         (transmissionMode==='full'?' · 逐包 ACK · 复核 ':' · '+settings.window+' 块/窗口 · 复核 ')+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
-    }).join('；')+'（非保证速率）。'+(result.noise?' 静默测量建议：本机 '+result.noise.local.cutoff+' Hz，对端 '+result.noise.remote.cutoff+' Hz；仅自动模式应用，实际值按接收频带限制。':'');
+    }).join('；')+'（非保证速率）。';
   }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
@@ -217,7 +214,7 @@ for(const id of ['highpass-mode','highpass-frequency'])$(id).addEventListener('c
   const settings=filterOptions();
   if(node)node.transport.setHighpass(settings);
   if(simplex)simplex.transport.setHighpass(settings);
-  if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings,noiseProfile:receiverNoiseProfile}).filterState());
+  if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings}).filterState());
   $('negotiation-result').textContent='接收滤波已修改，请重新自动协商验证效果。';
 }));
 window.addEventListener('resize',()=>spectrumDisplay.draw());

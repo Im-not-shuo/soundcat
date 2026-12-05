@@ -45,9 +45,9 @@ test('short bitmap supports 256 packets, full format retains 4000-packet compati
   assert.throws(() => a.run("controlPacket({kind:'poll', short:true, size:257, bitmap:new Uint8Array(33)})"));
 });
 
-test('all modulation modes and FEC rates still decode data', () => {
+test('supported legacy modulation modes and FEC rates still decode data', () => {
   const a = app();
-  for (let mode = 0; mode < 4; mode++) for (let fec = 0; fec < 4; fec++) {
+  for (const mode of [0,2]) for (let fec = 0; fec < 4; fec++) {
     assert.equal(a.run(`(() => {
       const bytes = Uint8Array.from({length: PAYLOAD}, (_, i) => (i * 17) & 255);
       const profile = getProfile(1, 1, 3, ${mode}, ${fec});
@@ -55,6 +55,41 @@ test('all modulation modes and FEC rates still decode data', () => {
       return packet?.block.every((b, i) => b === bytes[i]);
     })()`), true, `mode=${mode}, fec=${fec}`);
   }
+});
+
+test('removed mode IDs are rejected by profiles and negotiation frames', () => {
+  const a=app();
+  assert.deepEqual(Array.from(a.run('MODE_IDS')),[0,2,4,5,6,7,8]);
+  for(const mode of [1,3]) {
+    assert.throws(()=>a.run(`getProfile(1,1,3,${mode},0)`));
+    assert.throws(()=>a.run(`customProfile({low:2000,high:10000,fft:1024,cp:3,mode:${mode},fec:0})`));
+    assert.equal(a.run(`(()=>{
+      const packet=tunePacket({compact:true,v:12,type:'request',sid:'0123456789abcdef',rid:1,
+        method:'TUNE_PREPARE',params:{spec:{low:2000,high:10000,fft:1024,cp:3,mode:2,fec:0},count:3,id:1}});
+      packet[HEADER+18]=${mode};
+      view(packet).setUint32(packet.length-4,crc32(packet.subarray(0,packet.length-4)),true);
+      return parseTunePacket(packet);
+    })()`),null);
+  }
+});
+
+test('streaming decoder skips reserved legacy mode IDs and receives the next valid packet', () => {
+  const a=app();
+  const result=a.run(`(()=>{
+    const base=getProfile(1,1,3,0,0);
+    const waves=[1,3].map(mode=>modulatePacket(Uint8Array.of(9),99,0,1,{...base,id:base.id|(mode<<2)}));
+    const rejected=waves.every(w=>readConfig(w,0)===null&&demodulatePacket(w,0)===null);
+    waves.push(modulatePacket(Uint8Array.of(42),123,0,1));
+    const samples=new Float32Array(waves.reduce((sum,w)=>sum+w.length,0)+4096);
+    let offset=2048;
+    for(const wave of waves){samples.set(wave,offset);offset+=wave.length;}
+    const packets=[],receiver=new Receiver(p=>{packets.push(p);return false;});
+    for(let i=0;i<samples.length;i+=2048)receiver.push(samples.subarray(i,i+2048));
+    return {rejected,ids:packets.map(p=>p.id),bytes:packets.map(p=>p.block[0])};
+  })()`);
+  assert.equal(result.rejected,true);
+  assert.deepEqual(Array.from(result.ids),[123]);
+  assert.deepEqual(Array.from(result.bytes),[42]);
 });
 
 test('streaming decoder switches between short controls and legacy data', () => {
@@ -123,7 +158,7 @@ test('CRC detects damaged control contents and invalid short versions are reject
 
 test('custom frequency bands and every modulation/FEC combination decode',()=>{
  const a=app();
- for(const [low,high] of [[1800,3600],[3125,9375],[16000,22000]])for(let mode=0;mode<9;mode++)for(let fec=0;fec<4;fec++){
+ for(const [low,high] of [[1800,3600],[3125,9375],[16000,22000]])for(const mode of [0,2,4,5,6,7,8])for(let fec=0;fec<4;fec++){
   assert.equal(a.run(`(()=>{const p=customProfile({low:${low},high:${high},fft:2048,cp:3,mode:${mode},fec:${fec}});
    const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255);
    const packet=demodulatePacket(modulatePacket(block,22,0,1,p),0,p);
@@ -199,7 +234,7 @@ test('QAM equalization tolerates frequency-selective echoes, attenuation, gain d
 test('QAM increases payload capacity while preserving the legacy configuration format',()=>{
  const a=app();const result=a.run(`(()=>{
   const spec={low:2000,high:10000,fft:1024,cp:3,mode:2,fec:0};
-  return [2,4,5,6,7,8].map(mode=>{const p=customProfile({...spec,mode});return {bits:p.bitsPerCarrier,slots:p.slots,frame:p.frame,differential:p.differential};});
+  return [2,4,5,6,7,8].map(mode=>{const p=customProfile({...spec,mode});return {bits:p.bitsPerCarrier,slots:p.slots,frame:p.frame};});
  })()`);
  assert.deepEqual(Array.from(result,p=>p.bits),[2,4,6,8,10,12]);
  assert.equal(result[1].slots,2*result[0].slots);assert.equal(result[2].slots,3*result[0].slots);
@@ -207,7 +242,6 @@ test('QAM increases payload capacity while preserving the legacy configuration f
  assert.equal(result[5].slots,6*result[0].slots);assert.ok(result[5].frame<result[4].frame);
  assert.ok(result[4].frame<result[3].frame);
  assert.ok(result[3].frame<result[2].frame&&result[2].frame<result[1].frame&&result[1].frame<result[0].frame);
- assert.ok(result.every(p=>!p.differential));
  for(const mode of [4,5,6,7,8])assert.throws(()=>a.run(`getProfile(1,1,3,${mode},0)`));
  assert.throws(()=>a.run('customProfile({low:2000,high:10000,fft:1024,cp:3,mode:9,fec:0})'));
 });

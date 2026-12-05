@@ -106,7 +106,7 @@ class AutoNegotiator {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const finalistLimit=QAM_LEVELS.size;
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
-    const refinements=2*(MODES.length+FFT_SIZES.length+4+4);
+    const refinements=2*(MODE_IDS.length+FFT_SIZES.length+4+4);
     // Later candidates depend on measured bands; budget their remaining count
     // using the current frame duration, then revise at each search phase.
     this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+refinements;
@@ -133,7 +133,7 @@ class AutoNegotiator {
     for(const direction of ['upload','download']) {
       const seed=seeds[direction];
       let best=seed;
-      for(const [field,values] of [['mode',MODES.map((_,i)=>i)],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
+      for(const [field,values] of [['mode',MODE_IDS],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
         const origin=best.spec;
         for(const value of values) {
           const spec={...origin,[field]:value};

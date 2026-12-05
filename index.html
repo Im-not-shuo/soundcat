@@ -56,7 +56,7 @@
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
-<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
 </div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口并调整补发参数</span></label>
@@ -65,10 +65,10 @@
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="highpass-settings"><div class="row">
-<label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="auto">自动：协商时测量环境噪声</option><option value="manual">手动设置截止频率</option></select></label>
+<label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="manual">手动设置截止频率</option></select></label>
 <label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
 </div><p id="highpass-status" class="hint">高通已关闭</p>
-<p class="hint">任一端选择自动后，自动协商会先约定静默时段：两端各测约 1.2 秒原始噪声，再用双向试包验证。截止频率最多为当前最低接收频率的 1/4；关闭和手动模式保持本机选择。请在监听前设置。单工不进行噪声协商。</p></div>
+<p class="hint">请在监听前设置，两端分别控制自己的接收滤波。手动截止频率最多为当前最低接收频率的 1/4，实际值会显示在上方。传输参数协商不进行噪声测量或交换滤波设置。</p></div>
 <p id="awake-status" class="hint" aria-live="polite">监听或传输期间自动请求保持屏幕常亮。</p>
 <p class="hint">手机上请保持页面在前台，不要手动锁屏。常亮无法保证锁屏或后台继续传输；不支持时请延长系统自动锁屏时间。</p>
 <p id="audio-interrupted" class="hint" role="status" hidden>音频被系统暂停，请恢复音频后检查传输状态。单工缺失的数据需手动补发。</p>
@@ -97,8 +97,10 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
-const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8, 10, 12];
+// Keep wire IDs stable; removed modes 1 and 3 remain reserved.
+const MODES = ['bpsk', null, 'qpsk', null, '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
+const MODE_IDS = MODES.flatMap((name,id)=>name?[id]:[]);
+const BITS_PER_CARRIER = [1, 0, 2, 0, 4, 6, 8, 10, 12];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -115,7 +117,6 @@ const PACKETS_PER_CHUNK = 16;
 const CHUNKS_PER_WAV = 16;
 const MAX_WAV = 100 * 1024 * 1024;
 const MAGIC = 0x31544353; // SCT1, little endian
-const DIFFERENTIAL_MAGIC = 0x31444353; // SCD1, little endian
 const CONFIGURED_MAGIC = 0x32544353; // SCT2, little endian
 const STEPS = PACKET * 8 + 6;
 const CHIRP_SIZE = 1024;
@@ -163,7 +164,7 @@ const geometries = new Map();
 function getProfile(band, size, cp, mode, fec) {
   // The legacy configuration word has only two mode bits. QAM is negotiated
   // explicitly via custom profiles and must never alias a legacy profile ID.
-  if(!Number.isInteger(mode)||mode<0||mode>3)throw new Error('旧版帧不支持此调制方式，请使用协商参数。');
+  if(![0,2].includes(mode))throw new Error('旧版帧仅支持 BPSK 或 QPSK，请使用有效调制参数。');
   const geometryId = (((band << 2) | size) << 2) | cp;
   const id = (((geometryId << 2) | mode) << 2) | fec;
   if (profiles.has(id)) return profiles.get(id);
@@ -195,12 +196,12 @@ function getProfile(band, size, cp, mode, fec) {
   const frameBits = dataSymbols * slots;
   let interleave = 109;
   while (gcd(interleave, frameBits) !== 1) interleave += 2;
-  const legacy = band === 1 && size === 1 && cp === 3 && mode >= 2 && fec === 0;
+  const legacy = band === 1 && size === 1 && cp === 3 && mode === 2 && fec === 0;
   const trainingStart = TRAINING + (legacy ? 0 : CONFIG_SAMPLES);
   const frame = trainingStart + (2 + dataSymbols) * geometry.symbol + TRAILING;
 
   const profile = {id, band, mode, fec, geometry, bitsPerCarrier, slots, dataSymbols, frameBits, interleave,
-    legacy, differential: Boolean(mode & 1), trainingStart, frame,
+    legacy, trainingStart, frame,
     packetBytes: PACKET, steps: STEPS, coding: fecPositions[fec],
     window: frame - TRAILING - geometry.lead};
   profiles.set(id, profile);
@@ -388,21 +389,15 @@ function pilotSign(symbol, pilot) {
   return (symbol + pilot) % 2 ? -1 : 1;
 }
 
-function trainingPolarity(bin) {
-  return bin % 2 ? -1 : 1;
-}
-
-function trainingSymbol(geometry, differential) {
-  const key = differential ? 'differentialTraining' : 'training';
-  if (geometry[key]) return geometry[key];
+function trainingSymbol(geometry) {
+  if (geometry.training) return geometry.training;
   const real = new Float64Array(geometry.fftSize);
   const imag = new Float64Array(geometry.fftSize);
   for (const bin of [...geometry.data, ...geometry.pilots]) {
-    const sign = differential ? trainingPolarity(bin) : 1;
-    putCarrier(real, imag, bin, sign * geometry.signs[bin - geometry.first], 0);
+    putCarrier(real, imag, bin, geometry.signs[bin - geometry.first], 0);
   }
   fft(real, imag, true);
-  geometry[key] = real;
+  geometry.training = real;
   return real;
 }
 
@@ -430,7 +425,7 @@ function qamMetrics(value,levels,axisBits,weight,soft,offset) {
   }
 }
 
-function modulateSymbol(bits, index, profile, previous) {
+function modulateSymbol(bits, index, profile) {
   const {geometry, slots, bitsPerCarrier} = profile;
   const real = new Float64Array(geometry.fftSize);
   const imag = new Float64Array(geometry.fftSize);
@@ -441,14 +436,7 @@ function modulateSymbol(bits, index, profile, previous) {
     const offset = index * slots + bitsPerCarrier * i;
     const r = levels ? qamAmplitude(bits,offset,axisBits,levels) : bits[offset] ? -amplitude : amplitude;
     const q = levels ? qamAmplitude(bits,offset+axisBits,axisBits,levels) : bitsPerCarrier === 2 ? (bits[offset + 1] ? -amplitude : amplitude) : 0;
-    if (previous) {
-      const a = previous.real[i], b = previous.imag[i];
-      previous.real[i] = r * a - q * b;
-      previous.imag[i] = q * a + r * b;
-      putCarrier(real, imag, bin, previous.real[i], previous.imag[i]);
-    } else {
-      putCarrier(real, imag, bin, r, q);
-    }
+    putCarrier(real, imag, bin, r, q);
   });
   fft(real, imag, true);
   return real;
@@ -481,7 +469,7 @@ function writeConfig(out, profile) {
 }
 
 function dataMagic(profile) {
-  return profile.custom ? CUSTOM_MAGIC : profile.legacy ? (profile.differential ? DIFFERENTIAL_MAGIC : MAGIC) : CONFIGURED_MAGIC;
+  return profile.custom ? CUSTOM_MAGIC : profile.legacy ? MAGIC : CONFIGURED_MAGIC;
 }
 
 function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
@@ -563,20 +551,15 @@ function modulateFrame(packet, profile) {
   waveform.set(profile.chirp || chirp);
   if (!profile.legacy && !profile.custom) writeConfig(waveform, profile);
 
-  const {geometry, trainingStart, differential} = profile;
-  const {symbol, fftSize, data, pilots, signs, first} = geometry;
+  const {geometry, trainingStart} = profile;
+  const {symbol, fftSize, data, pilots} = geometry;
   const gain = 5 * (fftSize / 1024) * Math.sqrt(120 / (data.length + pilots.length));
-  putSymbol(waveform, trainingStart, trainingSymbol(geometry, false), geometry, gain);
-  putSymbol(waveform, trainingStart + symbol, trainingSymbol(geometry, differential), geometry, gain);
+  putSymbol(waveform, trainingStart, trainingSymbol(geometry), geometry, gain);
+  putSymbol(waveform, trainingStart + symbol, trainingSymbol(geometry), geometry, gain);
 
-  // The second payload training symbol seeds each differential carrier.
-  const previous = differential ? {
-    real: Float64Array.from(data, bin => trainingPolarity(bin) * signs[bin - first]),
-    imag: new Float64Array(data.length)
-  } : null;
   const coded = encodeBits(packet, profile);
   for (let i = 0; i < profile.dataSymbols; i++) {
-    const samples = modulateSymbol(coded, i, profile, previous);
+    const samples = modulateSymbol(coded, i, profile);
     putSymbol(waveform, trainingStart + (i + 2) * symbol, samples, geometry, gain);
   }
   return waveform;
@@ -736,26 +719,16 @@ function readConfig(samples, start) {
     return (word & 0x3ff) === CONTROL_PROFILE.id ? SHORT_CONTROL_PROFILE : BASE_PROFILE;
   }
   if ((word & 0xfc00) !== CONFIG_SIGNATURE) return BASE_PROFILE;
-  const profile = getProfile((word >> 8) & 3, (word >> 6) & 3, (word >> 4) & 3, (word >> 2) & 3, word & 3);
+  const mode = (word >> 2) & 3;
+  if(![0,2].includes(mode))return null;
+  const profile = getProfile((word >> 8) & 3, (word >> 6) & 3, (word >> 4) & 3, mode, word & 3);
   return profile.legacy ? BASE_PROFILE : profile;
-}
-
-// An older headerless packet signals QPSK versus DQPSK in its training symbols.
-function legacyDifferential(a, b, geometry) {
-  const sumReal = [0, 0], sumImag = [0, 0];
-  for (const bin of [...geometry.data, ...geometry.pilots]) {
-    const [r, q] = matchedCarrier(b, a, bin);
-    sumReal[bin % 2] += r;
-    sumImag[bin % 2] += q;
-  }
-  return sumReal[0] * sumReal[1] + sumImag[0] * sumImag[1] < 0;
 }
 
 function estimateChannel(samples, start, profile) {
   const {geometry} = profile;
   const a = spectrum(samples, start, geometry.fftSize);
   const b = spectrum(samples, start + geometry.symbol, geometry.fftSize);
-  const differential = profile.legacy ? legacyDifferential(a, b, geometry) : profile.differential;
   const referenceNoise = nullNoise(b, geometry);
   const noiseFloor = (nullNoise(a, geometry) + referenceNoise) / 2;
   const real = new Float64Array(geometry.fftSize);
@@ -764,31 +737,26 @@ function estimateChannel(samples, start, profile) {
   const noise = new Float64Array(geometry.fftSize);
   for (let bin = geometry.first; bin <= geometry.last; bin++) {
     const sign = geometry.signs[bin - geometry.first] / 2;
-    const polarity = differential ? trainingPolarity(bin) : 1;
-    const br = b.real[bin] * polarity;
-    const bq = b.imag[bin] * polarity;
+    const br = b.real[bin];
+    const bq = b.imag[bin];
     real[bin] = (a.real[bin] + br) * sign;
     imag[bin] = (a.imag[bin] + bq) * sign;
     power[bin] = real[bin] ** 2 + imag[bin] ** 2;
     noise[bin] = Math.max(noiseFloor, ((a.real[bin] - br) ** 2 + (a.imag[bin] - bq) ** 2) / 2);
   }
-  return {real, imag, power, noise, differential, reference: b, referenceNoise};
+  return {real, imag, power, noise};
 }
 
 // Fit the rotation and timing slope across the pilot carriers.
-function pilotPhase(received, channel, symbol, previous, geometry) {
+function pilotPhase(received, channel, symbol, geometry) {
   const middle = (geometry.first + geometry.last + 1) / 2;
   let weight = 0, x = 0, y = 0, xx = 0, xy = 0;
   let lastAngle;
   geometry.pilots.forEach((bin, i) => {
     const w = Math.min(100, channel.power[bin] / channel.noise[bin]);
     if (w < 2) return;
-    const [r, q] = matchedCarrier(received, previous || channel, bin);
-    let sign = pilotSign(symbol, i);
-    if (previous) {
-      sign *= symbol ? pilotSign(symbol - 1, i) :
-        trainingPolarity(bin) * geometry.signs[bin - geometry.first];
-    }
+    const [r, q] = matchedCarrier(received, channel, bin);
+    const sign = pilotSign(symbol, i);
     let angle = Math.atan2(sign * q, sign * r);
     if (lastAngle !== undefined) angle += 2 * Math.PI * Math.round((lastAngle - angle) / (2 * Math.PI));
     lastAngle = angle;
@@ -818,31 +786,24 @@ function pilotGain(received,channel,symbol,geometry,phase,slope) {
 }
 
 function demodulatePacket(samples, start, profile = readConfig(samples, start)) {
+  if(!profile)return null;
   const {geometry, bitsPerCarrier, slots} = profile;
   const training = start + profile.trainingStart + geometry.prefix - geometry.lead;
   const channel = estimateChannel(samples, training, profile);
   const soft = new Float32Array(profile.frameBits);
   const levels=QAM_LEVELS.get(bitsPerCarrier),axisBits=bitsPerCarrier/2;
-  let previous = channel.differential ? channel.reference : null;
-  let previousNoise = channel.referenceNoise;
   for (let i = 0; i < profile.dataSymbols; i++) {
     const received = spectrum(samples, training + (i + 2) * geometry.symbol, geometry.fftSize);
-    const [phase, slope] = pilotPhase(received, channel, i, previous, geometry);
+    const [phase, slope] = pilotPhase(received, channel, i, geometry);
     const noiseFloor = nullNoise(received, geometry);
     const gain=levels?pilotGain(received,channel,i,geometry,phase,slope):1;
     geometry.data.forEach((bin, j) => {
-      const [r, q] = matchedCarrier(received, previous || channel, bin);
+      const [r, q] = matchedCarrier(received, channel, bin);
       const angle = phase + slope * bin;
       const cos = Math.cos(angle), sin = Math.sin(angle);
       const floor = Math.max(channel.noise[bin], channel.power[bin] / (levels?10000:100));
       const noise = Math.max(noiseFloor, floor);
-      let weight = 1 / noise;
-      if (previous) {
-        const priorNoise = Math.max(previousNoise, floor);
-        const currentPower = received.real[bin] ** 2 + received.imag[bin] ** 2;
-        const priorPower = previous.real[bin] ** 2 + previous.imag[bin] ** 2;
-        weight = channel.power[bin] / (noise * priorPower + priorNoise * currentPower + noise * priorNoise);
-      }
+      const weight = 1 / noise;
       const offset = i * slots + bitsPerCarrier * j;
       if(levels) {
         const power=Math.max(channel.power[bin],1e-12),scale=power*gain;
@@ -854,17 +815,12 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
         if (bitsPerCarrier === 2) soft[offset + 1] = (q * cos - r * sin) * weight;
       }
     });
-    if (previous) {
-      previous = received;
-      previousNoise = noiseFloor;
-    }
   }
   const packet = decodeBits(soft, profile);
   const fields = view(packet);
   if (fields.getUint32(packet.length - 4, true) !== crc32(packet.subarray(0, packet.length - 4))) return null;
   const magic = fields.getUint32(0, true);
   const id = fields.getUint32(4, true);
-  const known = profile.legacy && channel.differential ? getProfile(1, 1, 3, 3, 0) : profile;
   if(magic===TUNE_MAGIC&&profile.custom&&profile.short) {
     const rpc=parseTunePacket(packet);return rpc?{rpc}:null;
   }
@@ -877,15 +833,15 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
   if (magic === CONTROL_MAGIC) {
     if (profile.legacy) return null;
     const frame = parseControl(packet);
-    return frame ? Object.assign(frame, {id, profile: known}) : null;
+    return frame ? Object.assign(frame, {id, profile}) : null;
   }
-  if (profile.packetBytes !== PACKET || magic !== dataMagic(known)) return null;
+  if (profile.packetBytes !== PACKET || magic !== dataMagic(profile)) return null;
   const index = fields.getUint16(8, true)+(magic===CUSTOM_MAGIC?packet[14]*65536:0);
   const count = fields.getUint16(10, true)+(magic===CUSTOM_MAGIC?packet[15]*65536:0);
   const length = fields.getUint16(12, true);
   if (!count || count > MAX_PACKETS || index >= count || !length || length > PAYLOAD ||
       (index < count - 1 && length !== PAYLOAD)) return null;
-  return {id, index, count, block: packet.subarray(HEADER, HEADER + length), profile: known};
+  return {id, index, count, block: packet.subarray(HEADER, HEADER + length), profile};
 }
 
 class Receiver {
@@ -938,6 +894,7 @@ class Receiver {
         else {
           if (this.candidate + TRAINING + CONFIG_SAMPLES > this.length) break;
           this.profile = readConfig(this.buffer, this.candidate);
+          if(!this.profile){this.cursor=this.candidate+128;this.candidate=-1;this.rejected++;continue;}
         }
       }
       if (this.candidate + this.profile.window > this.length) break;
@@ -1099,7 +1056,7 @@ function validateSpec(value) {
   const {low, high, fft, cp, mode, fec} = value;
   if (![low, high, fft, cp, mode, fec].every(Number.isInteger) || low < 100 ||
       high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp > 3 ||
-      mode < 0 || mode >= MODES.length || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
+      !MODE_IDS.includes(mode) || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
   const bins = Math.floor(high * fft / RATE) - Math.ceil(low * fft / RATE) + 1;
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
   return {low, high, fft, cp, mode, fec};
@@ -1137,7 +1094,7 @@ function customProfile(value, short = false, packetBytes = short ? SHORT_PACKET 
   });
   const p = {key, spec, custom: true, short, legacy: false, mode, fec, geometry, packetBytes, steps,
     coding, bitsPerCarrier, slots, dataSymbols, frameBits, interleave, frame, trainingStart: TRAINING,
-    window: frame - TRAILING - geometry.lead, differential: mode===1||mode===3, chirp: sweep};
+    window: frame - TRAILING - geometry.lead, chirp: sweep};
   // Bounded profile cache: requests can advertise arbitrary legal profiles.
   if (customProfiles.size >= 64) customProfiles.delete(customProfiles.keys().next().value);
   customProfiles.set(key, p);
@@ -1149,7 +1106,7 @@ function transferProfiles(spec, adaptive) {
     if(specs[0].mode>=4) {
       const modes=[7,6,5,4,2,0].filter(mode=>mode<specs[0].mode);
       for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
-    } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
+    } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:0,fec:0});
   }
   return specs.map(s => customProfile(s));
 }
@@ -1166,7 +1123,7 @@ function tunePacket(message) {
     const duplex=(response?data:p).duplex??'half';
     if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
     body[14]=duplex==='full'?1:0;
-    body[15]=(response?data:p).noise?1:0;
+    // Byte 15 remains reserved; no filter settings are negotiated.
   }
   if(response) {
     if(method===0){if(!Number.isInteger(data.maxFrequency)||data.maxFrequency<10000||data.maxFrequency>22000)throw new Error('频率能力无效。');f.setUint16(12,data.maxFrequency,true);}
@@ -1204,7 +1161,7 @@ function parseTunePacket(packet) {
   if(method==='TUNE_BEGIN') {
     if(b[14]>1||b[15]>1)return null;
     const data=m.type==='response'?m.data:m.params;
-    if(b[14])data.duplex='full';if(b[15])data.noise=true;
+    if(b[14])data.duplex='full';
   }
   return m;
 }
@@ -1497,7 +1454,7 @@ class AutoNegotiator {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const finalistLimit=QAM_LEVELS.size;
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
-    const refinements=2*(MODES.length+FFT_SIZES.length+4+4);
+    const refinements=2*(MODE_IDS.length+FFT_SIZES.length+4+4);
     // Later candidates depend on measured bands; budget their remaining count
     // using the current frame duration, then revise at each search phase.
     this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+refinements;
@@ -1524,7 +1481,7 @@ class AutoNegotiator {
     for(const direction of ['upload','download']) {
       const seed=seeds[direction];
       let best=seed;
-      for(const [field,values] of [['mode',MODES.map((_,i)=>i)],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
+      for(const [field,values] of [['mode',MODE_IDS],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
         const origin=best.spec;
         for(const value of values) {
           const spec={...origin,[field]:value};
@@ -1797,14 +1754,13 @@ class SoundNode {
   newSession(sid, options) {
     options={...options,duplex:this.duplex};
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
-      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null,
-      noiseBefore:this.transport.noiseProfile??null,tuningAccepted:false};
+      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
   async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
     const stage=({TUNE_BEGIN:'协商联络',TUNE_PREPARE:'试包准备',TUNE_DOWN:'下行试包与结果确认',
-      TUNE_RESULT:'双向试包最终结果确认',NOISE_BEGIN:'静默测量准备',NOISE_RESULT:'噪声结果确认',CLOSE:'关闭请求确认'})[method]||method;
+      TUNE_RESULT:'双向试包最终结果确认',CLOSE:'关闭请求确认'})[method]||method;
     const label=stage+'（'+method+'）';
     const rid=method==='CLOSE'&&this.clientClosing?.session===session?this.clientClosing.rid:randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
@@ -1814,7 +1770,7 @@ class SoundNode {
         if(attempt)session.fast=false;
         // Keep the same request ID when falling back to regular RPC: the peer
         // must return the cached result, not replay probes or reset their score.
-        Object.assign(message,{compact:!method.startsWith('NOISE_')&&!(method.startsWith('TUNE_')&&attempt>=2),fast:session.op==='tune'&&session.fast!==false});
+        Object.assign(message,{compact:!(method.startsWith('TUNE_')&&attempt>=2),fast:session.op==='tune'&&session.fast!==false});
       }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
@@ -1824,10 +1780,7 @@ class SoundNode {
       try {
         await this.emit(message,session.abort.signal);
         const timeout=this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_RPC,['HELLO','STATUS'].includes(method)?12:4);
-        // Never retransmit a noise-control request inside the reserved quiet
-        // interval, even when the initial acknowledgement was lost.
-        if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
-          method.startsWith('NOISE_')?Math.max(timeout,this.transport.noiseRetryTimeout??6000):timeout);
+        if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),timeout);
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
@@ -1974,7 +1927,7 @@ class SoundNode {
     if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
     if(m.method==='CLOSE_ACK') {
       const s=this.active;
-      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent){s.tuningAccepted=true;this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');}
+      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent){this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');}
       return;
     }
     if(this.answeringRequests.has(key))return;
@@ -2005,9 +1958,7 @@ class SoundNode {
         s.op='tune';s.started=true;s.status='tuning';this.active=s;this.touch(s);
         this.status('正在与客户端自动协商传输参数。');
       }
-      const noise=Boolean(m.params?.noise||this.transport.highpass?.mode==='auto');
-      if(noise&&!this.transport.measureNoise)throw new Error('服务端不支持静默噪声测量，请更新两端页面。');
-      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000,duplex:this.duplex,...(noise?{noise:true}:{})}};
+      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000,duplex:this.duplex}};
     }
     if(m.method==='HELLO') {
       if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
@@ -2049,22 +2000,6 @@ class SoundNode {
     }
     this.touch(s);
     if(s.closing&&!['CLOSE','ABORT','STATUS'].includes(m.method))throw new Error('会话正在关闭，等待最终确认。');
-    if(m.method==='NOISE_BEGIN') {
-      if(s.op!=='tune'||!this.transport.measureNoise||s.probe)throw new Error('当前不能开始静默噪声测量。');
-      return {data:{ready:true},after:()=>{
-        if(s.noiseTask||s.abort.signal.aborted||this.active!==s)return;
-        this.status('两端静默测量环境噪声，请保持周围环境不变。');
-        s.noiseTask=this.transport.measureNoise(s.abort.signal).catch(error=>{s.noiseError=error;return null;});
-      }};
-    }
-    if(m.method==='NOISE_RESULT') {
-      if(s.op!=='tune'||!s.noiseTask)throw new Error('尚未开始噪声测量。');
-      const measured=await s.noiseTask;aborted(s.abort.signal);
-      if(s.noiseError)throw s.noiseError;
-      this.transport.setNoiseProfile(measured);
-      this.status('环境噪声测量完成，等待双向试包验证。');
-      return {data:measured};
-    }
     if(m.method.startsWith('TUNE_')) {
       if(s.op!=='tune')throw new Error('当前不是参数协商会话。');
       if(m.method==='TUNE_PREPARE') {
@@ -2193,7 +2128,6 @@ class SoundNode {
     clearTimeout(s.closing?.timer);
     if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
-    if(s.op==='tune'&&!s.tuningAccepted)this.transport.setNoiseProfile?.(s.noiseBefore);
     if(this.pollWait?.session===s)this.pollWait.resolve(null);
     for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
     clearTimeout(this.lease); this.lease=0;
@@ -2283,29 +2217,14 @@ class SoundNode {
     this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
       await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
-      const wantsNoise=this.transport.highpass?.mode==='auto';
-      const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex,...(wantsNoise?{noise:true}:{})},s);
+      const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex},s);
       if((remote.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致。');
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
-      if(wantsNoise&&!remote.noise)throw new Error('对端不支持静默噪声测量，请更新两端页面。');
-      let noise;
-      if(remote.noise) {
-        if(!this.transport.measureNoise)throw new Error('本机不支持静默噪声测量。');
-        this.status('正在约定静默时段，两端将先测量环境噪声再发测试包。');
-        this.estimate({kind:'probe',state:'静默测量环境噪声，随后验证滤波与传输参数'});
-        await this.call('NOISE_BEGIN',{},s,3,6000);
-        const local=await this.transport.measureNoise(s.abort.signal);
-        const peer=await this.call('NOISE_RESULT',{},s,3,6000);
-        if(!peer||![peer.cutoff,peer.peakHz,peer.peakDb,peer.referenceDb].every(Number.isFinite)||peer.cutoff<0||peer.cutoff>500)throw new Error('服务端噪声测量结果无效。');
-        this.transport.setNoiseProfile(local);noise={local,remote:peer};
-        this.status('静默噪声测量完成，正在用双向试包验证接收滤波与传输参数。');
-      }
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
       const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value),this.duplex==='full');
       const result=await tuner.run(maximum,thorough);
-      if(noise)result.noise=noise;
       this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
-      await this.closeSession(s);s.tuningAccepted=true;this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
+      await this.closeSession(s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }
@@ -2333,26 +2252,11 @@ class SoundNode {
 // Source: audio.js
 'use strict';
 function validateHighpass(value={mode:'off',frequency:300}) {
-  if(!value||!['off','auto','manual'].includes(value.mode)||
+  if(!value||!['off','manual'].includes(value.mode)||
     (value.mode==='manual'&&(!Number.isFinite(value.frequency)||value.frequency<10||value.frequency>2000))) {
     throw new Error('高通滤波参数无效：手动截止频率需为 10–2000 Hz。');
   }
   return {mode:value.mode,frequency:value.mode==='manual'?value.frequency:300};
-}
-// Compare low-frequency peaks to the average 0.5–2 kHz noise floor. This is a
-// conservative starting point; successful probe packets still decide the link.
-function noiseRecommendation(power,sampleRate,fftSize) {
-  let reference=0,count=0,peak=0,peakHz=0;
-  for(let i=0;i<power.length;i++) {
-    const hz=i*sampleRate/fftSize,value=power[i];
-    if(!Number.isFinite(value)||value<0)continue;
-    if(hz<=500&&value>peak){peak=value;peakHz=hz;}
-    if(hz>=500&&hz<=2000){reference+=value;count++;}
-  }
-  const peakDb=10*Math.log10(Math.max(1e-14,peak));
-  const referenceDb=10*Math.log10(Math.max(1e-14,reference/Math.max(1,count)));
-  const cutoff=peakDb>-80&&peakDb-referenceDb>=12?Math.min(500,Math.max(20,Math.ceil(2*peakHz/10)*10)):0;
-  return {cutoff,peakHz:Math.round(peakHz),peakDb:Math.round(peakDb),referenceDb:Math.round(referenceDb)};
 }
 const CAPTURE_WORKLET = `
 class SoundCapture extends AudioWorkletProcessor {
@@ -2364,11 +2268,11 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,noiseProfile=null,onFilter=()=>{},onState=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{}}={}) {
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
-    this.highpass=validateHighpass(highpass);this.noiseProfile=noiseProfile;this.onFilter=onFilter;this.highpassNode=null;
+    this.highpass=validateHighpass(highpass);this.onFilter=onFilter;this.highpassNode=null;
     this.gain=gain;this.onError=onError;this.context=null;this.stream=null;this.sources=new Set();
     this.queue=Promise.resolve();this.epoch=0;this.transmitting=false;this.specs=[];this.receivers=[];this.onPacket=()=>{};
   }
@@ -2381,13 +2285,12 @@ class AudioTransport {
     if(this.input)throw new Error('请先停止监听，再修改高通滤波设置。');
     this.highpass=settings;this.updateHighpass();
   }
-  setNoiseProfile(value) {this.noiseProfile=value;this.updateHighpass();}
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
     const low=lows.length?Math.min(...lows):2000;
-    const requested=this.highpass.mode==='off'?0:this.highpass.mode==='manual'?this.highpass.frequency:this.noiseProfile?.cutoff??300;
+    const requested=this.highpass.mode==='off'?0:this.highpass.frequency;
     const cutoff=Math.min(requested,low/4);
-    return {mode:this.highpass.mode,requested,cutoff,limited:cutoff<requested,low,active:Boolean(this.input),noiseProfile:this.noiseProfile};
+    return {mode:this.highpass.mode,requested,cutoff,limited:cutoff<requested,low,active:Boolean(this.input)};
   }
   updateHighpass() {
     const state=this.filterState();
@@ -2485,41 +2388,15 @@ class AudioTransport {
       this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
     } catch(error){await this.stop();throw error;}
   }
-  enqueue(action,signal,transmit=true) {
+  enqueue(action,signal) {
     const epoch=this.epoch;
     const job=this.queue.catch(()=>{}).then(async()=>{
       aborted(signal);if(epoch!==this.epoch||!this.context||this.context.state==='closed')throw new Error('音频任务已停止。');
-      this.transmitting=transmit;
+      this.transmitting=true;
       try {await action(()=>{aborted(signal);if(epoch!==this.epoch)throw new Error('音频任务已取消。');});}
-      finally{this.transmitting=false;if(transmit&&!this.fullDuplex)this.resetReceivers();}
+      finally{this.transmitting=false;if(!this.fullDuplex)this.resetReceivers();}
     });
     this.queue=job;return job;
-  }
-  async measureNoise(signal) {
-    if(!this.input||!this.context.createAnalyser)throw new Error('请先开启麦克风，才能测量环境噪声。');
-    let result;
-    // Reserve the output queue without playing anything; reception stays active
-    // so cancellation and duplicate control requests can still be processed.
-    await this.enqueue(async check=>{
-      const analyser=this.context.createAnalyser();analyser.fftSize=8192;analyser.smoothingTimeConstant=0;
-      const bins=new Float32Array(analyser.frequencyBinCount),power=new Float64Array(bins.length);
-      const started=performance.now(),sampleEnd=started+1800;let samples=0;
-      this.input.connect(analyser).connect(this.silent);
-      try {
-        await waitMs(600,signal);check();
-        while(performance.now()<sampleEnd) {
-          check();if(this.context.state!=='running')throw new Error('音频已暂停，请恢复页面后重新协商。');
-          analyser.getFloatFrequencyData(bins);samples++;
-          for(let i=0;i<bins.length;i++)if(Number.isFinite(bins[i]))power[i]+=10**(Math.max(-140,Math.min(0,bins[i]))/10);
-          await waitMs(Math.max(1,Math.min(75,sampleEnd-performance.now())),signal);
-        }
-        check();if(samples<8)throw new Error('噪声采样不足，请保持页面在前台后重试。');
-        for(let i=0;i<power.length;i++)power[i]/=samples;
-        result=noiseRecommendation(power,this.context.sampleRate,analyser.fftSize);
-        const guard=started+2400-performance.now();if(guard>0)await waitMs(guard,signal);check();
-      } finally {try{this.input?.disconnect(analyser);}catch{}analyser.disconnect();}
-    },signal,false);
-    return result;
   }
   async play(samples,check,lead=0.7,tail=0.25) {
     check();const context=this.context;
@@ -2802,7 +2679,6 @@ let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download',directionSettings={};
 const duplexSettings={half:directionSettings,full:{}};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
-let receiverNoiseProfile=null;
 let estimateTimer=null;
 let pageLeaving=false;
 const screenAwake=new ScreenAwake({onChange:showAwake});
@@ -2830,12 +2706,10 @@ function recoverActivity(){
 }
 function filterOptions(){return validateHighpass({mode:$('highpass-mode').value,frequency:Number($('highpass-frequency').value)});}
 function showFilter(state) {
-  const label=state.mode==='off'?'高通已关闭':(state.mode==='auto'?'自动高通':'手动高通')+' · '+
+  const label=state.mode==='off'?'高通已关闭':'手动高通'+' · '+
     (state.cutoff?state.cutoff+' Hz':'旁路')+(state.active?'':'（未监听）');
-  $('highpass-status').textContent=label+(state.limited?' · 为保护当前 '+state.low+' Hz 起始频带，已降低截止频率':'')+
-    (state.mode==='auto'?(state.noiseProfile?' · 静默测量：低频峰值 '+state.noiseProfile.peakHz+' Hz / '+state.noiseProfile.peakDb+' dBFS':' · 尚未测量噪声，自动协商时将先静默测量'):'');
+  $('highpass-status').textContent=label+(state.limited?' · 为保护当前 '+state.low+' Hz 起始频带，已降低截止频率':'');
 }
-function filterChanged(state){if(state.active)receiverNoiseProfile=state.noiseProfile;showFilter(state);}
 function showEstimate(value){
   clearInterval(estimateTimer);estimateTimer=null;
   const output=$('time-estimate');output.hidden=!value;
@@ -2903,16 +2777,16 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
   node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
-  simplex.transport.setNoiseProfile(receiverNoiseProfile);return simplex;
+  return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
@@ -2979,7 +2853,7 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
       return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
         ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
         (transmissionMode==='full'?' · 逐包 ACK · 复核 ':' · '+settings.window+' 块/窗口 · 复核 ')+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
-    }).join('；')+'（非保证速率）。'+(result.noise?' 静默测量建议：本机 '+result.noise.local.cutoff+' Hz，对端 '+result.noise.remote.cutoff+' Hz；仅自动模式应用，实际值按接收频带限制。':'');
+    }).join('；')+'（非保证速率）。';
   }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
@@ -3012,7 +2886,7 @@ for(const id of ['highpass-mode','highpass-frequency'])$(id).addEventListener('c
   const settings=filterOptions();
   if(node)node.transport.setHighpass(settings);
   if(simplex)simplex.transport.setHighpass(settings);
-  if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings,noiseProfile:receiverNoiseProfile}).filterState());
+  if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings}).filterState());
   $('negotiation-result').textContent='接收滤波已修改，请重新自动协商验证效果。';
 }));
 window.addEventListener('resize',()=>spectrumDisplay.draw());

@@ -4,8 +4,10 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
-const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8, 10, 12];
+// Keep wire IDs stable; removed modes 1 and 3 remain reserved.
+const MODES = ['bpsk', null, 'qpsk', null, '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
+const MODE_IDS = MODES.flatMap((name,id)=>name?[id]:[]);
+const BITS_PER_CARRIER = [1, 0, 2, 0, 4, 6, 8, 10, 12];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -22,7 +24,6 @@ const PACKETS_PER_CHUNK = 16;
 const CHUNKS_PER_WAV = 16;
 const MAX_WAV = 100 * 1024 * 1024;
 const MAGIC = 0x31544353; // SCT1, little endian
-const DIFFERENTIAL_MAGIC = 0x31444353; // SCD1, little endian
 const CONFIGURED_MAGIC = 0x32544353; // SCT2, little endian
 const STEPS = PACKET * 8 + 6;
 const CHIRP_SIZE = 1024;
@@ -70,7 +71,7 @@ const geometries = new Map();
 function getProfile(band, size, cp, mode, fec) {
   // The legacy configuration word has only two mode bits. QAM is negotiated
   // explicitly via custom profiles and must never alias a legacy profile ID.
-  if(!Number.isInteger(mode)||mode<0||mode>3)throw new Error('旧版帧不支持此调制方式，请使用协商参数。');
+  if(![0,2].includes(mode))throw new Error('旧版帧仅支持 BPSK 或 QPSK，请使用有效调制参数。');
   const geometryId = (((band << 2) | size) << 2) | cp;
   const id = (((geometryId << 2) | mode) << 2) | fec;
   if (profiles.has(id)) return profiles.get(id);
@@ -102,12 +103,12 @@ function getProfile(band, size, cp, mode, fec) {
   const frameBits = dataSymbols * slots;
   let interleave = 109;
   while (gcd(interleave, frameBits) !== 1) interleave += 2;
-  const legacy = band === 1 && size === 1 && cp === 3 && mode >= 2 && fec === 0;
+  const legacy = band === 1 && size === 1 && cp === 3 && mode === 2 && fec === 0;
   const trainingStart = TRAINING + (legacy ? 0 : CONFIG_SAMPLES);
   const frame = trainingStart + (2 + dataSymbols) * geometry.symbol + TRAILING;
 
   const profile = {id, band, mode, fec, geometry, bitsPerCarrier, slots, dataSymbols, frameBits, interleave,
-    legacy, differential: Boolean(mode & 1), trainingStart, frame,
+    legacy, trainingStart, frame,
     packetBytes: PACKET, steps: STEPS, coding: fecPositions[fec],
     window: frame - TRAILING - geometry.lead};
   profiles.set(id, profile);
@@ -295,21 +296,15 @@ function pilotSign(symbol, pilot) {
   return (symbol + pilot) % 2 ? -1 : 1;
 }
 
-function trainingPolarity(bin) {
-  return bin % 2 ? -1 : 1;
-}
-
-function trainingSymbol(geometry, differential) {
-  const key = differential ? 'differentialTraining' : 'training';
-  if (geometry[key]) return geometry[key];
+function trainingSymbol(geometry) {
+  if (geometry.training) return geometry.training;
   const real = new Float64Array(geometry.fftSize);
   const imag = new Float64Array(geometry.fftSize);
   for (const bin of [...geometry.data, ...geometry.pilots]) {
-    const sign = differential ? trainingPolarity(bin) : 1;
-    putCarrier(real, imag, bin, sign * geometry.signs[bin - geometry.first], 0);
+    putCarrier(real, imag, bin, geometry.signs[bin - geometry.first], 0);
   }
   fft(real, imag, true);
-  geometry[key] = real;
+  geometry.training = real;
   return real;
 }
 
@@ -337,7 +332,7 @@ function qamMetrics(value,levels,axisBits,weight,soft,offset) {
   }
 }
 
-function modulateSymbol(bits, index, profile, previous) {
+function modulateSymbol(bits, index, profile) {
   const {geometry, slots, bitsPerCarrier} = profile;
   const real = new Float64Array(geometry.fftSize);
   const imag = new Float64Array(geometry.fftSize);
@@ -348,14 +343,7 @@ function modulateSymbol(bits, index, profile, previous) {
     const offset = index * slots + bitsPerCarrier * i;
     const r = levels ? qamAmplitude(bits,offset,axisBits,levels) : bits[offset] ? -amplitude : amplitude;
     const q = levels ? qamAmplitude(bits,offset+axisBits,axisBits,levels) : bitsPerCarrier === 2 ? (bits[offset + 1] ? -amplitude : amplitude) : 0;
-    if (previous) {
-      const a = previous.real[i], b = previous.imag[i];
-      previous.real[i] = r * a - q * b;
-      previous.imag[i] = q * a + r * b;
-      putCarrier(real, imag, bin, previous.real[i], previous.imag[i]);
-    } else {
-      putCarrier(real, imag, bin, r, q);
-    }
+    putCarrier(real, imag, bin, r, q);
   });
   fft(real, imag, true);
   return real;
@@ -388,7 +376,7 @@ function writeConfig(out, profile) {
 }
 
 function dataMagic(profile) {
-  return profile.custom ? CUSTOM_MAGIC : profile.legacy ? (profile.differential ? DIFFERENTIAL_MAGIC : MAGIC) : CONFIGURED_MAGIC;
+  return profile.custom ? CUSTOM_MAGIC : profile.legacy ? MAGIC : CONFIGURED_MAGIC;
 }
 
 function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
@@ -470,20 +458,15 @@ function modulateFrame(packet, profile) {
   waveform.set(profile.chirp || chirp);
   if (!profile.legacy && !profile.custom) writeConfig(waveform, profile);
 
-  const {geometry, trainingStart, differential} = profile;
-  const {symbol, fftSize, data, pilots, signs, first} = geometry;
+  const {geometry, trainingStart} = profile;
+  const {symbol, fftSize, data, pilots} = geometry;
   const gain = 5 * (fftSize / 1024) * Math.sqrt(120 / (data.length + pilots.length));
-  putSymbol(waveform, trainingStart, trainingSymbol(geometry, false), geometry, gain);
-  putSymbol(waveform, trainingStart + symbol, trainingSymbol(geometry, differential), geometry, gain);
+  putSymbol(waveform, trainingStart, trainingSymbol(geometry), geometry, gain);
+  putSymbol(waveform, trainingStart + symbol, trainingSymbol(geometry), geometry, gain);
 
-  // The second payload training symbol seeds each differential carrier.
-  const previous = differential ? {
-    real: Float64Array.from(data, bin => trainingPolarity(bin) * signs[bin - first]),
-    imag: new Float64Array(data.length)
-  } : null;
   const coded = encodeBits(packet, profile);
   for (let i = 0; i < profile.dataSymbols; i++) {
-    const samples = modulateSymbol(coded, i, profile, previous);
+    const samples = modulateSymbol(coded, i, profile);
     putSymbol(waveform, trainingStart + (i + 2) * symbol, samples, geometry, gain);
   }
   return waveform;
@@ -643,26 +626,16 @@ function readConfig(samples, start) {
     return (word & 0x3ff) === CONTROL_PROFILE.id ? SHORT_CONTROL_PROFILE : BASE_PROFILE;
   }
   if ((word & 0xfc00) !== CONFIG_SIGNATURE) return BASE_PROFILE;
-  const profile = getProfile((word >> 8) & 3, (word >> 6) & 3, (word >> 4) & 3, (word >> 2) & 3, word & 3);
+  const mode = (word >> 2) & 3;
+  if(![0,2].includes(mode))return null;
+  const profile = getProfile((word >> 8) & 3, (word >> 6) & 3, (word >> 4) & 3, mode, word & 3);
   return profile.legacy ? BASE_PROFILE : profile;
-}
-
-// An older headerless packet signals QPSK versus DQPSK in its training symbols.
-function legacyDifferential(a, b, geometry) {
-  const sumReal = [0, 0], sumImag = [0, 0];
-  for (const bin of [...geometry.data, ...geometry.pilots]) {
-    const [r, q] = matchedCarrier(b, a, bin);
-    sumReal[bin % 2] += r;
-    sumImag[bin % 2] += q;
-  }
-  return sumReal[0] * sumReal[1] + sumImag[0] * sumImag[1] < 0;
 }
 
 function estimateChannel(samples, start, profile) {
   const {geometry} = profile;
   const a = spectrum(samples, start, geometry.fftSize);
   const b = spectrum(samples, start + geometry.symbol, geometry.fftSize);
-  const differential = profile.legacy ? legacyDifferential(a, b, geometry) : profile.differential;
   const referenceNoise = nullNoise(b, geometry);
   const noiseFloor = (nullNoise(a, geometry) + referenceNoise) / 2;
   const real = new Float64Array(geometry.fftSize);
@@ -671,31 +644,26 @@ function estimateChannel(samples, start, profile) {
   const noise = new Float64Array(geometry.fftSize);
   for (let bin = geometry.first; bin <= geometry.last; bin++) {
     const sign = geometry.signs[bin - geometry.first] / 2;
-    const polarity = differential ? trainingPolarity(bin) : 1;
-    const br = b.real[bin] * polarity;
-    const bq = b.imag[bin] * polarity;
+    const br = b.real[bin];
+    const bq = b.imag[bin];
     real[bin] = (a.real[bin] + br) * sign;
     imag[bin] = (a.imag[bin] + bq) * sign;
     power[bin] = real[bin] ** 2 + imag[bin] ** 2;
     noise[bin] = Math.max(noiseFloor, ((a.real[bin] - br) ** 2 + (a.imag[bin] - bq) ** 2) / 2);
   }
-  return {real, imag, power, noise, differential, reference: b, referenceNoise};
+  return {real, imag, power, noise};
 }
 
 // Fit the rotation and timing slope across the pilot carriers.
-function pilotPhase(received, channel, symbol, previous, geometry) {
+function pilotPhase(received, channel, symbol, geometry) {
   const middle = (geometry.first + geometry.last + 1) / 2;
   let weight = 0, x = 0, y = 0, xx = 0, xy = 0;
   let lastAngle;
   geometry.pilots.forEach((bin, i) => {
     const w = Math.min(100, channel.power[bin] / channel.noise[bin]);
     if (w < 2) return;
-    const [r, q] = matchedCarrier(received, previous || channel, bin);
-    let sign = pilotSign(symbol, i);
-    if (previous) {
-      sign *= symbol ? pilotSign(symbol - 1, i) :
-        trainingPolarity(bin) * geometry.signs[bin - geometry.first];
-    }
+    const [r, q] = matchedCarrier(received, channel, bin);
+    const sign = pilotSign(symbol, i);
     let angle = Math.atan2(sign * q, sign * r);
     if (lastAngle !== undefined) angle += 2 * Math.PI * Math.round((lastAngle - angle) / (2 * Math.PI));
     lastAngle = angle;
@@ -725,31 +693,24 @@ function pilotGain(received,channel,symbol,geometry,phase,slope) {
 }
 
 function demodulatePacket(samples, start, profile = readConfig(samples, start)) {
+  if(!profile)return null;
   const {geometry, bitsPerCarrier, slots} = profile;
   const training = start + profile.trainingStart + geometry.prefix - geometry.lead;
   const channel = estimateChannel(samples, training, profile);
   const soft = new Float32Array(profile.frameBits);
   const levels=QAM_LEVELS.get(bitsPerCarrier),axisBits=bitsPerCarrier/2;
-  let previous = channel.differential ? channel.reference : null;
-  let previousNoise = channel.referenceNoise;
   for (let i = 0; i < profile.dataSymbols; i++) {
     const received = spectrum(samples, training + (i + 2) * geometry.symbol, geometry.fftSize);
-    const [phase, slope] = pilotPhase(received, channel, i, previous, geometry);
+    const [phase, slope] = pilotPhase(received, channel, i, geometry);
     const noiseFloor = nullNoise(received, geometry);
     const gain=levels?pilotGain(received,channel,i,geometry,phase,slope):1;
     geometry.data.forEach((bin, j) => {
-      const [r, q] = matchedCarrier(received, previous || channel, bin);
+      const [r, q] = matchedCarrier(received, channel, bin);
       const angle = phase + slope * bin;
       const cos = Math.cos(angle), sin = Math.sin(angle);
       const floor = Math.max(channel.noise[bin], channel.power[bin] / (levels?10000:100));
       const noise = Math.max(noiseFloor, floor);
-      let weight = 1 / noise;
-      if (previous) {
-        const priorNoise = Math.max(previousNoise, floor);
-        const currentPower = received.real[bin] ** 2 + received.imag[bin] ** 2;
-        const priorPower = previous.real[bin] ** 2 + previous.imag[bin] ** 2;
-        weight = channel.power[bin] / (noise * priorPower + priorNoise * currentPower + noise * priorNoise);
-      }
+      const weight = 1 / noise;
       const offset = i * slots + bitsPerCarrier * j;
       if(levels) {
         const power=Math.max(channel.power[bin],1e-12),scale=power*gain;
@@ -761,17 +722,12 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
         if (bitsPerCarrier === 2) soft[offset + 1] = (q * cos - r * sin) * weight;
       }
     });
-    if (previous) {
-      previous = received;
-      previousNoise = noiseFloor;
-    }
   }
   const packet = decodeBits(soft, profile);
   const fields = view(packet);
   if (fields.getUint32(packet.length - 4, true) !== crc32(packet.subarray(0, packet.length - 4))) return null;
   const magic = fields.getUint32(0, true);
   const id = fields.getUint32(4, true);
-  const known = profile.legacy && channel.differential ? getProfile(1, 1, 3, 3, 0) : profile;
   if(magic===TUNE_MAGIC&&profile.custom&&profile.short) {
     const rpc=parseTunePacket(packet);return rpc?{rpc}:null;
   }
@@ -784,15 +740,15 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
   if (magic === CONTROL_MAGIC) {
     if (profile.legacy) return null;
     const frame = parseControl(packet);
-    return frame ? Object.assign(frame, {id, profile: known}) : null;
+    return frame ? Object.assign(frame, {id, profile}) : null;
   }
-  if (profile.packetBytes !== PACKET || magic !== dataMagic(known)) return null;
+  if (profile.packetBytes !== PACKET || magic !== dataMagic(profile)) return null;
   const index = fields.getUint16(8, true)+(magic===CUSTOM_MAGIC?packet[14]*65536:0);
   const count = fields.getUint16(10, true)+(magic===CUSTOM_MAGIC?packet[15]*65536:0);
   const length = fields.getUint16(12, true);
   if (!count || count > MAX_PACKETS || index >= count || !length || length > PAYLOAD ||
       (index < count - 1 && length !== PAYLOAD)) return null;
-  return {id, index, count, block: packet.subarray(HEADER, HEADER + length), profile: known};
+  return {id, index, count, block: packet.subarray(HEADER, HEADER + length), profile};
 }
 
 class Receiver {
@@ -845,6 +801,7 @@ class Receiver {
         else {
           if (this.candidate + TRAINING + CONFIG_SAMPLES > this.length) break;
           this.profile = readConfig(this.buffer, this.candidate);
+          if(!this.profile){this.cursor=this.candidate+128;this.candidate=-1;this.rejected++;continue;}
         }
       }
       if (this.candidate + this.profile.window > this.length) break;
@@ -1006,7 +963,7 @@ function validateSpec(value) {
   const {low, high, fft, cp, mode, fec} = value;
   if (![low, high, fft, cp, mode, fec].every(Number.isInteger) || low < 100 ||
       high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp > 3 ||
-      mode < 0 || mode >= MODES.length || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
+      !MODE_IDS.includes(mode) || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
   const bins = Math.floor(high * fft / RATE) - Math.ceil(low * fft / RATE) + 1;
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
   return {low, high, fft, cp, mode, fec};
@@ -1044,7 +1001,7 @@ function customProfile(value, short = false, packetBytes = short ? SHORT_PACKET 
   });
   const p = {key, spec, custom: true, short, legacy: false, mode, fec, geometry, packetBytes, steps,
     coding, bitsPerCarrier, slots, dataSymbols, frameBits, interleave, frame, trainingStart: TRAINING,
-    window: frame - TRAILING - geometry.lead, differential: mode===1||mode===3, chirp: sweep};
+    window: frame - TRAILING - geometry.lead, chirp: sweep};
   // Bounded profile cache: requests can advertise arbitrary legal profiles.
   if (customProfiles.size >= 64) customProfiles.delete(customProfiles.keys().next().value);
   customProfiles.set(key, p);
@@ -1056,7 +1013,7 @@ function transferProfiles(spec, adaptive) {
     if(specs[0].mode>=4) {
       const modes=[7,6,5,4,2,0].filter(mode=>mode<specs[0].mode);
       for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
-    } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
+    } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:0,fec:0});
   }
   return specs.map(s => customProfile(s));
 }
@@ -1073,7 +1030,7 @@ function tunePacket(message) {
     const duplex=(response?data:p).duplex??'half';
     if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
     body[14]=duplex==='full'?1:0;
-    body[15]=(response?data:p).noise?1:0;
+    // Byte 15 remains reserved; no filter settings are negotiated.
   }
   if(response) {
     if(method===0){if(!Number.isInteger(data.maxFrequency)||data.maxFrequency<10000||data.maxFrequency>22000)throw new Error('频率能力无效。');f.setUint16(12,data.maxFrequency,true);}
@@ -1111,7 +1068,7 @@ function parseTunePacket(packet) {
   if(method==='TUNE_BEGIN') {
     if(b[14]>1||b[15]>1)return null;
     const data=m.type==='response'?m.data:m.params;
-    if(b[14])data.duplex='full';if(b[15])data.noise=true;
+    if(b[14])data.duplex='full';
   }
   return m;
 }

@@ -73,15 +73,18 @@ test('audio recovery button resumes an interrupted context without replacing the
  assert.equal(resumed,1);assert.equal(n.active,session);assert.equal(e.get('audio-interrupted').hidden,true);
  n.transport.context=null;n.active=null;n.running=false;run('renderControls()');
 });
-test('receiver filter controls persist automatic calibration and do not affect simplex playback permissions',async()=>{
+test('receiver filter controls offer only manual and off without affecting simplex playback permissions',async()=>{
  const {elements:e,run}=setup();await Promise.resolve();
  e.get('highpass-mode').value='manual';e.get('highpass-frequency').value='450';await e.get('highpass-mode').listeners.change();
  assert.equal(e.get('highpass-frequency-label').hidden,false);
  const node=await run('getNode()');assert.equal(node.transport.highpass.frequency,450);
- e.get('highpass-mode').value='auto';await e.get('highpass-mode').listeners.change();
- assert.equal(node.transport.highpass.mode,'auto');assert.equal(e.get('highpass-frequency-label').hidden,true);
- run('filterChanged({active:true,mode:"auto",cutoff:120,noiseProfile:{cutoff:120,peakHz:60,peakDb:-30,referenceDb:-90}})');
- await node.stop();run('node=null');assert.equal((await run('getNode()')).transport.noiseProfile.cutoff,120);
+ e.get('highpass-mode').value='off';await e.get('highpass-mode').listeners.change();
+ assert.equal(node.transport.highpass.mode,'off');assert.equal(e.get('highpass-frequency-label').hidden,true);
+ e.get('highpass-mode').value='manual';await e.get('highpass-mode').listeners.change();
+ await node.stop();run('node=null');assert.equal((await run('getNode()')).transport.highpass.frequency,450);
+ const html=fs.readFileSync(path.join(__dirname,'../tools/index.template.html'),'utf8');
+ const filterSelect=/<select id="highpass-mode">(.*?)<\/select>/.exec(html)[1];
+ assert.deepEqual([...filterSelect.matchAll(/value="([^"]+)"/g)].map(m=>m[1]),['off','manual']);
  node.running=true;run('node.running=true;renderControls()');assert.equal(e.get('highpass-mode').disabled,true);
  run('node.running=false');e.get('transmission-mode').value='simplex';await e.get('transmission-mode').listeners.change();
  assert.equal(e.get('highpass-settings').hidden,true);

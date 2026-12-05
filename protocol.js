@@ -229,14 +229,13 @@ class SoundNode {
   newSession(sid, options) {
     options={...options,duplex:this.duplex};
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
-      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null,
-      noiseBefore:this.transport.noiseProfile??null,tuningAccepted:false};
+      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
   async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
     const stage=({TUNE_BEGIN:'协商联络',TUNE_PREPARE:'试包准备',TUNE_DOWN:'下行试包与结果确认',
-      TUNE_RESULT:'双向试包最终结果确认',NOISE_BEGIN:'静默测量准备',NOISE_RESULT:'噪声结果确认',CLOSE:'关闭请求确认'})[method]||method;
+      TUNE_RESULT:'双向试包最终结果确认',CLOSE:'关闭请求确认'})[method]||method;
     const label=stage+'（'+method+'）';
     const rid=method==='CLOSE'&&this.clientClosing?.session===session?this.clientClosing.rid:randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
@@ -246,7 +245,7 @@ class SoundNode {
         if(attempt)session.fast=false;
         // Keep the same request ID when falling back to regular RPC: the peer
         // must return the cached result, not replay probes or reset their score.
-        Object.assign(message,{compact:!method.startsWith('NOISE_')&&!(method.startsWith('TUNE_')&&attempt>=2),fast:session.op==='tune'&&session.fast!==false});
+        Object.assign(message,{compact:!(method.startsWith('TUNE_')&&attempt>=2),fast:session.op==='tune'&&session.fast!==false});
       }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
@@ -256,10 +255,7 @@ class SoundNode {
       try {
         await this.emit(message,session.abort.signal);
         const timeout=this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_RPC,['HELLO','STATUS'].includes(method)?12:4);
-        // Never retransmit a noise-control request inside the reserved quiet
-        // interval, even when the initial acknowledgement was lost.
-        if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
-          method.startsWith('NOISE_')?Math.max(timeout,this.transport.noiseRetryTimeout??6000):timeout);
+        if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),timeout);
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
@@ -406,7 +402,7 @@ class SoundNode {
     if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
     if(m.method==='CLOSE_ACK') {
       const s=this.active;
-      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent){s.tuningAccepted=true;this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');}
+      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent){this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');}
       return;
     }
     if(this.answeringRequests.has(key))return;
@@ -437,9 +433,7 @@ class SoundNode {
         s.op='tune';s.started=true;s.status='tuning';this.active=s;this.touch(s);
         this.status('正在与客户端自动协商传输参数。');
       }
-      const noise=Boolean(m.params?.noise||this.transport.highpass?.mode==='auto');
-      if(noise&&!this.transport.measureNoise)throw new Error('服务端不支持静默噪声测量，请更新两端页面。');
-      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000,duplex:this.duplex,...(noise?{noise:true}:{})}};
+      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000,duplex:this.duplex}};
     }
     if(m.method==='HELLO') {
       if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
@@ -481,22 +475,6 @@ class SoundNode {
     }
     this.touch(s);
     if(s.closing&&!['CLOSE','ABORT','STATUS'].includes(m.method))throw new Error('会话正在关闭，等待最终确认。');
-    if(m.method==='NOISE_BEGIN') {
-      if(s.op!=='tune'||!this.transport.measureNoise||s.probe)throw new Error('当前不能开始静默噪声测量。');
-      return {data:{ready:true},after:()=>{
-        if(s.noiseTask||s.abort.signal.aborted||this.active!==s)return;
-        this.status('两端静默测量环境噪声，请保持周围环境不变。');
-        s.noiseTask=this.transport.measureNoise(s.abort.signal).catch(error=>{s.noiseError=error;return null;});
-      }};
-    }
-    if(m.method==='NOISE_RESULT') {
-      if(s.op!=='tune'||!s.noiseTask)throw new Error('尚未开始噪声测量。');
-      const measured=await s.noiseTask;aborted(s.abort.signal);
-      if(s.noiseError)throw s.noiseError;
-      this.transport.setNoiseProfile(measured);
-      this.status('环境噪声测量完成，等待双向试包验证。');
-      return {data:measured};
-    }
     if(m.method.startsWith('TUNE_')) {
       if(s.op!=='tune')throw new Error('当前不是参数协商会话。');
       if(m.method==='TUNE_PREPARE') {
@@ -625,7 +603,6 @@ class SoundNode {
     clearTimeout(s.closing?.timer);
     if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
-    if(s.op==='tune'&&!s.tuningAccepted)this.transport.setNoiseProfile?.(s.noiseBefore);
     if(this.pollWait?.session===s)this.pollWait.resolve(null);
     for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
     clearTimeout(this.lease); this.lease=0;
@@ -715,29 +692,14 @@ class SoundNode {
     this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
       await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
-      const wantsNoise=this.transport.highpass?.mode==='auto';
-      const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex,...(wantsNoise?{noise:true}:{})},s);
+      const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex},s);
       if((remote.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致。');
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
-      if(wantsNoise&&!remote.noise)throw new Error('对端不支持静默噪声测量，请更新两端页面。');
-      let noise;
-      if(remote.noise) {
-        if(!this.transport.measureNoise)throw new Error('本机不支持静默噪声测量。');
-        this.status('正在约定静默时段，两端将先测量环境噪声再发测试包。');
-        this.estimate({kind:'probe',state:'静默测量环境噪声，随后验证滤波与传输参数'});
-        await this.call('NOISE_BEGIN',{},s,3,6000);
-        const local=await this.transport.measureNoise(s.abort.signal);
-        const peer=await this.call('NOISE_RESULT',{},s,3,6000);
-        if(!peer||![peer.cutoff,peer.peakHz,peer.peakDb,peer.referenceDb].every(Number.isFinite)||peer.cutoff<0||peer.cutoff>500)throw new Error('服务端噪声测量结果无效。');
-        this.transport.setNoiseProfile(local);noise={local,remote:peer};
-        this.status('静默噪声测量完成，正在用双向试包验证接收滤波与传输参数。');
-      }
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
       const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value),this.duplex==='full');
       const result=await tuner.run(maximum,thorough);
-      if(noise)result.noise=noise;
       this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
-      await this.closeSession(s);s.tuningAccepted=true;this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
+      await this.closeSession(s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }

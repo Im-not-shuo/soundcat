@@ -51,7 +51,7 @@
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
-<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
 </div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口并调整补发参数</span></label>
@@ -60,10 +60,10 @@
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="highpass-settings"><div class="row">
-<label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="auto">自动：协商时测量环境噪声</option><option value="manual">手动设置截止频率</option></select></label>
+<label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="manual">手动设置截止频率</option></select></label>
 <label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
 </div><p id="highpass-status" class="hint">高通已关闭</p>
-<p class="hint">任一端选择自动后，自动协商会先约定静默时段：两端各测约 1.2 秒原始噪声，再用双向试包验证。截止频率最多为当前最低接收频率的 1/4；关闭和手动模式保持本机选择。请在监听前设置。单工不进行噪声协商。</p></div>
+<p class="hint">请在监听前设置，两端分别控制自己的接收滤波。手动截止频率最多为当前最低接收频率的 1/4，实际值会显示在上方。传输参数协商不进行噪声测量或交换滤波设置。</p></div>
 <p id="awake-status" class="hint" aria-live="polite">监听或传输期间自动请求保持屏幕常亮。</p>
 <p class="hint">手机上请保持页面在前台，不要手动锁屏。常亮无法保证锁屏或后台继续传输；不支持时请延长系统自动锁屏时间。</p>
 <p id="audio-interrupted" class="hint" role="status" hidden>音频被系统暂停，请恢复音频后检查传输状态。单工缺失的数据需手动补发。</p>

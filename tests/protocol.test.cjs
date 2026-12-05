@@ -223,11 +223,13 @@ test('real file selection exposes only explicitly selected files and rejects rem
 });
 test('detailed tuning selects a bidirectionally working profile within both device limits',async t=>{
  const {client,server,files,a,b}=await pair(t,{maxFrequency:21000},
-   {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||p.spec.cp<2||p.spec.fec>1||p.spec.mode===3});
+   {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||p.spec.cp<2||p.spec.fec>1});
  const result=await client.negotiate({thorough:true});
  assert.equal(result.maxFrequency,18000);assert.ok(result.download.options.spec.high<=12000);
- assert.ok(result.download.options.spec.cp>=2);assert.ok(result.download.options.spec.fec<=1);assert.notEqual(result.download.options.spec.mode,3);
+ assert.ok(result.download.options.spec.cp>=2);assert.ok(result.download.options.spec.fec<=1);
  assert.equal(result.upload.received,8);assert.equal(result.download.received,8);assert.ok(result.tested>8);
+ const probed=[...a.log,...b.log].filter(x=>x.kind==='data').map(x=>x.profile.mode);
+ assert.ok(probed.length>0);assert.ok(probed.every(mode=>[0,2,4,5,6,7,8].includes(mode)));
  assert.equal(result.download.options.adaptive,true);assert.equal(files.writes,0);
  assert.equal(client.active,null);assert.equal(server.active,null);
  assert.ok([...a.log,...b.log].filter(x=>x.kind==='data').every(x=>x.profile.spec.high<=18000));
@@ -832,51 +834,20 @@ test('full duplex automatic negotiation verifies 4096-QAM through actual wavefor
  for(const direction of ['upload','download']){assert.equal(result[direction].options.spec.mode,8);assert.equal(result[direction].received,8);}
 });
 
-function noiseTransport(transport,mode='auto',measure=null){
- transport.highpass={mode,frequency:300};transport.noiseRetryTimeout=25;transport.noiseCalls=0;transport.noiseProfile={cutoff:80,peakHz:40,peakDb:-50,referenceDb:-90};
- transport.setNoiseProfile=value=>{transport.noiseProfile=value;};
- transport.measureNoise=async signal=>{
-  transport.noiseCalls++;transport.measuring=true;transport.log.push({kind:'noise-start'});
-  try{return measure?await measure(signal):await new Promise(resolve=>setTimeout(()=>resolve({cutoff:200,peakHz:100,peakDb:-40,referenceDb:-100}),2));}
-  finally{transport.measuring=false;transport.log.push({kind:'noise-end'});}
- };
-}
-for(const duplex of ['half','full'])for(const autoSide of ['client','server'])test(duplex+' negotiation measures both receivers before probes when '+autoSide+' enables automatic filtering',async t=>{
+for(const duplex of ['half','full'])for(const thorough of [false,true])test(duplex+' '+(thorough?'detailed':'quick')+' negotiation leaves local manual/off filter settings unchanged and sends no noise requests',async t=>{
  const {client,server,a,b}=await pair(t,{duplex},{duplex});
- noiseTransport(a,autoSide==='client'?'auto':'manual');noiseTransport(b,autoSide==='server'?'auto':'off');
+ const manual=Object.freeze({mode:'manual',frequency:450}),off=Object.freeze({mode:'off',frequency:300});
+ a.highpass=manual;b.highpass=off;
+ const result=await client.negotiate({thorough});
+ assert.equal(a.highpass,manual);assert.equal(b.highpass,off);
+ assert.equal(result.noise,undefined);
  for(const transport of [a,b]){
-  const send=transport.sendData.bind(transport);
-  transport.sendData=(...args)=>{assert.equal(a.measuring,false);assert.equal(b.measuring,false);assert.ok(a.noiseProfile.cutoff===200&&b.noiseProfile.cutoff===200);return send(...args);};
+  assert.ok(transport.log.some(x=>x.kind==='data'));
+  assert.equal(transport.log.some(x=>x.message?.method?.startsWith('NOISE_')),false);
+  for(const entry of transport.log.filter(x=>x.message?.method==='TUNE_BEGIN')){
+   assert.equal(entry.message.params?.noise,undefined);assert.equal(entry.message.data?.noise,undefined);
+  }
  }
- const result=await client.negotiate();assert.equal(result.noise.local.cutoff,200);assert.equal(result.noise.remote.cutoff,200);
- for(const transport of [a,b]){
-  assert.equal(transport.noiseCalls,1);assert.equal(transport.noiseProfile.cutoff,200);
-  assert.ok(transport.log.findIndex(x=>x.kind==='noise-end')<transport.log.findIndex(x=>x.kind==='data'));
- }
- assert.equal(b.highpass.mode,autoSide==='server'?'auto':'off');assert.equal(a.highpass.mode,autoSide==='client'?'auto':'manual');
- assert.equal(server.active,null);assert.equal(client.active,null);
-});
-for(const method of ['NOISE_BEGIN','NOISE_RESULT'])test('lost '+method+' response does not repeat sampling or transmit inside the quiet interval',async t=>{
- const {client,a,b}=await pair(t);noiseTransport(a);noiseTransport(b);let lost=false;
- b.options.dropMessage=m=>{
-  if(m.type!=='response'||lost)return false;
-  const request=a.log.find(x=>x.message?.type==='request'&&x.message.rid===m.rid)?.message;
-  if(request?.method===method){lost=true;return true;}return false;
- };
- const result=await client.negotiate();assert.equal(lost,true);assert.equal(a.noiseCalls,1);assert.equal(b.noiseCalls,1);assert.equal(result.noise.local.cutoff,200);
- const requests=a.log.filter(x=>x.message?.method===method);assert.equal(requests.length,2);
-});
-test('failed verification restores prior noise recommendations on both peers',async t=>{
- const {client,a,b}=await pair(t,{}, {dropData:()=>true});noiseTransport(a);noiseTransport(b);
- const beforeA=a.noiseProfile,beforeB=b.noiseProfile;
- await assert.rejects(client.negotiate(),/双向/);assert.equal(a.noiseProfile,beforeA);assert.equal(b.noiseProfile,beforeB);
-});
-test('cancelling a quiet measurement restores the old filter without starting probes',async t=>{
- const {client,server,a,b}=await pair(t);let started;
- const ready=new Promise(resolve=>{started=resolve;});
- noiseTransport(a,'auto',signal=>new Promise((_resolve,reject)=>{started();signal.addEventListener('abort',()=>reject(new Error('传输已取消。')),{once:true});}));
- noiseTransport(b);const beforeA=a.noiseProfile,beforeB=b.noiseProfile;
- const rejected=assert.rejects(client.negotiate(),/取消/);await ready;await client.cancel();await rejected;
- assert.equal(a.noiseProfile,beforeA);assert.equal(b.noiseProfile,beforeB);assert.equal(server.active,null);
- assert.equal(a.log.concat(b.log).some(x=>x.kind==='data'),false);
+ assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(client.active,null);assert.equal(server.active,null);
 });

@@ -1,25 +1,10 @@
 'use strict';
 function validateHighpass(value={mode:'off',frequency:300}) {
-  if(!value||!['off','auto','manual'].includes(value.mode)||
+  if(!value||!['off','manual'].includes(value.mode)||
     (value.mode==='manual'&&(!Number.isFinite(value.frequency)||value.frequency<10||value.frequency>2000))) {
     throw new Error('高通滤波参数无效：手动截止频率需为 10–2000 Hz。');
   }
   return {mode:value.mode,frequency:value.mode==='manual'?value.frequency:300};
-}
-// Compare low-frequency peaks to the average 0.5–2 kHz noise floor. This is a
-// conservative starting point; successful probe packets still decide the link.
-function noiseRecommendation(power,sampleRate,fftSize) {
-  let reference=0,count=0,peak=0,peakHz=0;
-  for(let i=0;i<power.length;i++) {
-    const hz=i*sampleRate/fftSize,value=power[i];
-    if(!Number.isFinite(value)||value<0)continue;
-    if(hz<=500&&value>peak){peak=value;peakHz=hz;}
-    if(hz>=500&&hz<=2000){reference+=value;count++;}
-  }
-  const peakDb=10*Math.log10(Math.max(1e-14,peak));
-  const referenceDb=10*Math.log10(Math.max(1e-14,reference/Math.max(1,count)));
-  const cutoff=peakDb>-80&&peakDb-referenceDb>=12?Math.min(500,Math.max(20,Math.ceil(2*peakHz/10)*10)):0;
-  return {cutoff,peakHz:Math.round(peakHz),peakDb:Math.round(peakDb),referenceDb:Math.round(referenceDb)};
 }
 const CAPTURE_WORKLET = `
 class SoundCapture extends AudioWorkletProcessor {
@@ -31,11 +16,11 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,noiseProfile=null,onFilter=()=>{},onState=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{}}={}) {
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
-    this.highpass=validateHighpass(highpass);this.noiseProfile=noiseProfile;this.onFilter=onFilter;this.highpassNode=null;
+    this.highpass=validateHighpass(highpass);this.onFilter=onFilter;this.highpassNode=null;
     this.gain=gain;this.onError=onError;this.context=null;this.stream=null;this.sources=new Set();
     this.queue=Promise.resolve();this.epoch=0;this.transmitting=false;this.specs=[];this.receivers=[];this.onPacket=()=>{};
   }
@@ -48,13 +33,12 @@ class AudioTransport {
     if(this.input)throw new Error('请先停止监听，再修改高通滤波设置。');
     this.highpass=settings;this.updateHighpass();
   }
-  setNoiseProfile(value) {this.noiseProfile=value;this.updateHighpass();}
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
     const low=lows.length?Math.min(...lows):2000;
-    const requested=this.highpass.mode==='off'?0:this.highpass.mode==='manual'?this.highpass.frequency:this.noiseProfile?.cutoff??300;
+    const requested=this.highpass.mode==='off'?0:this.highpass.frequency;
     const cutoff=Math.min(requested,low/4);
-    return {mode:this.highpass.mode,requested,cutoff,limited:cutoff<requested,low,active:Boolean(this.input),noiseProfile:this.noiseProfile};
+    return {mode:this.highpass.mode,requested,cutoff,limited:cutoff<requested,low,active:Boolean(this.input)};
   }
   updateHighpass() {
     const state=this.filterState();
@@ -152,41 +136,15 @@ class AudioTransport {
       this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
     } catch(error){await this.stop();throw error;}
   }
-  enqueue(action,signal,transmit=true) {
+  enqueue(action,signal) {
     const epoch=this.epoch;
     const job=this.queue.catch(()=>{}).then(async()=>{
       aborted(signal);if(epoch!==this.epoch||!this.context||this.context.state==='closed')throw new Error('音频任务已停止。');
-      this.transmitting=transmit;
+      this.transmitting=true;
       try {await action(()=>{aborted(signal);if(epoch!==this.epoch)throw new Error('音频任务已取消。');});}
-      finally{this.transmitting=false;if(transmit&&!this.fullDuplex)this.resetReceivers();}
+      finally{this.transmitting=false;if(!this.fullDuplex)this.resetReceivers();}
     });
     this.queue=job;return job;
-  }
-  async measureNoise(signal) {
-    if(!this.input||!this.context.createAnalyser)throw new Error('请先开启麦克风，才能测量环境噪声。');
-    let result;
-    // Reserve the output queue without playing anything; reception stays active
-    // so cancellation and duplicate control requests can still be processed.
-    await this.enqueue(async check=>{
-      const analyser=this.context.createAnalyser();analyser.fftSize=8192;analyser.smoothingTimeConstant=0;
-      const bins=new Float32Array(analyser.frequencyBinCount),power=new Float64Array(bins.length);
-      const started=performance.now(),sampleEnd=started+1800;let samples=0;
-      this.input.connect(analyser).connect(this.silent);
-      try {
-        await waitMs(600,signal);check();
-        while(performance.now()<sampleEnd) {
-          check();if(this.context.state!=='running')throw new Error('音频已暂停，请恢复页面后重新协商。');
-          analyser.getFloatFrequencyData(bins);samples++;
-          for(let i=0;i<bins.length;i++)if(Number.isFinite(bins[i]))power[i]+=10**(Math.max(-140,Math.min(0,bins[i]))/10);
-          await waitMs(Math.max(1,Math.min(75,sampleEnd-performance.now())),signal);
-        }
-        check();if(samples<8)throw new Error('噪声采样不足，请保持页面在前台后重试。');
-        for(let i=0;i<power.length;i++)power[i]/=samples;
-        result=noiseRecommendation(power,this.context.sampleRate,analyser.fftSize);
-        const guard=started+2400-performance.now();if(guard>0)await waitMs(guard,signal);check();
-      } finally {try{this.input?.disconnect(analyser);}catch{}analyser.disconnect();}
-    },signal,false);
-    return result;
   }
   async play(samples,check,lead=0.7,tail=0.25) {
     check();const context=this.context;
