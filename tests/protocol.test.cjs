@@ -515,7 +515,7 @@ for(const mode of [6,7,8])test('simplex sends and receives QAM mode '+mode+' thr
  assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);assert.equal(b.log.length,0);
 });
 
-test('both tuning modes choose maximum windows even when verification receives only seven packets',async()=>{
+test('both tuning modes retain initial 16-block windows even when verification receives only seven packets',async()=>{
  const {api}=environment();
  for(const thorough of [false,true]){
   const tuner=new api.AutoNegotiator(async(_spec,count)=>({up:count,down:count===8?7:count,count}),()=>{},new AbortController().signal);
@@ -524,7 +524,7 @@ test('both tuning modes choose maximum windows even when verification receives o
   assert.equal(result.download.received,7);assert.equal(result.download.options.adaptive,true);
  }
 });
-for(const op of ['put','get'])test(op+' keeps maximum windows despite frequent packet loss and missing feedback',async t=>{
+for(const op of ['put','get'])test(op+' keeps 16-block windows despite frequent packet loss and missing feedback',async t=>{
  const lost=new Set();let lostReplies=3;
  const senderOptions={dropData:index=>{if(index%19===0&&!lost.has(index)){lost.add(index);return true;}return false;}};
  const receiverOptions={dropControl:frame=>['report','complete'].includes(frame.kind)&&lostReplies-->0};
@@ -541,11 +541,11 @@ for(const op of ['put','get'])test(op+' keeps maximum windows despite frequent p
  for(const index of [...lost].filter(i=>i<256))assert.equal(log.slice(0,next).filter(x=>x.kind==='data'&&x.index===index).length,2);
 });
 test('manual small windows grow only when adaptation is enabled',async t=>{
- const {client,a}=await pair(t);const source=file('window.bin',new Uint8Array(100000));
+ const {client,a}=await pair(t);const source=file('window.bin',new Uint8Array(200000));
  for(const adaptive of [false,true]){
-  a.log=[];await client.transact('put',{...options,window:1,adaptive},source);
+  a.log=[];await client.transact('put',{...options,window:4,adaptive},source);
   const sizes=a.log.filter(x=>x.kind==='poll').map(x=>x.frame.size);
-  assert.deepEqual(sizes.slice(0,3),adaptive?[16,16,32]:[16,16,16]);
+  assert.deepEqual(sizes.slice(0,3),adaptive?[64,64,128]:[64,64,64]);
  }
 });
 
@@ -1004,4 +1004,111 @@ test('late file acceptance cannot turn a cancelled session back into successful 
  const rejected=assert.rejects(client.transact('put',options,file('slow.bin',Uint8Array.of(1))),/取消/);
  await started;const s=server.active;await server.cancel();await rejected;release();await s.save;
  assert.equal(s.status,'cancelled');assert.equal(server.active,null);
+});
+
+for(const duplex of ['half','full'])for(const op of ['put','get'])test(duplex+' '+op+' lowers subsequent new packets under sustained loss and recovers after clean traffic',async t=>{
+ const {client,server,files,a,b}=await pair(t,{duplex},{duplex}),sender=op==='put'?a:b,seen=new Map(),statuses=[];
+ (op==='put'?client:server).onStatus=text=>statuses.push(text);
+ sender.options.dropData=index=>{const n=seen.get(index)||0;seen.set(index,n+1);return n===0&&index<160;};
+ const bytes=Uint8Array.from({length:600*512},(_,i)=>i%251),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ files.files.set('changing.bin',bytes);
+ const result=await client.transact(op,settings,op==='put'?file('changing.bin',bytes):'changing.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('changing.bin'):Uint8Array.from(result.content),bytes);
+ const first=new Map();for(const entry of sender.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile);
+ assert.equal(first.get(0).mode,8);assert.ok([...first.values()].some(p=>p.mode===7));assert.ok([...first.values()].some(p=>p.mode<=6));
+ assert.deepEqual({...first.get(599).spec},settings.spec,'recovery restores the original prefix and FEC as well as modulation');
+ assert.ok(statuses.some(text=>text.includes('自动降档')));assert.ok(statuses.some(text=>text.includes('自动升档')));
+ for(const p of first.values()){assert.equal(p.spec.low,settings.spec.low);assert.equal(p.spec.high,settings.spec.high);assert.equal(p.spec.fft,settings.spec.fft);}
+ // Every repair is at least as robust as that packet's previous attempt,
+ // even if new packets have since recovered to a higher rate.
+ const previous=new Map(),rank=[8,7,6,5,4,2,0];
+ for(const entry of sender.log.filter(x=>x.kind==='data')){
+  if(previous.has(entry.index))assert.ok(rank.indexOf(entry.profile.mode)>=previous.get(entry.index));
+  previous.set(entry.index,rank.indexOf(entry.profile.mode));
+ }
+});
+for(const duplex of ['half','full'])test(duplex+' disabled adaptation holds new packets and repairs at the chosen rate despite sustained loss',async t=>{
+ const {client,files,a}=await pair(t,{duplex},{duplex}),seen=new Set();
+ a.options.dropData=index=>{if(index<80&&!seen.has(index)){seen.add(index);return true;}return false;};
+ const bytes=new Uint8Array(200*512),settings={...options,adaptive:false,spec:{...options.spec,mode:7,cp:4,fec:3}};
+ await client.transact('put',settings,file('fixed.bin',bytes));assert.deepEqual(files.uploads.get('fixed.bin'),bytes);
+ assert.ok(a.log.filter(x=>x.kind==='data').every(x=>JSON.stringify(x.profile.spec)===JSON.stringify(settings.spec)));
+});
+for(const duplex of ['half','full'])test(duplex+' many repairs of one packet do not masquerade as widespread packet loss',async t=>{
+ let losses=40;const {client,files,a}=await pair(t,{duplex,dropData:index=>index===5&&losses-->0},{duplex});
+ const bytes=new Uint8Array(100*512),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ await client.transact('put',settings,file('isolated.bin',bytes));assert.deepEqual(files.uploads.get('isolated.bin'),bytes);
+ const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
+ assert.ok([...first.values()].every(mode=>mode===8));assert.ok(a.log.some(x=>x.kind==='data'&&x.index===5&&x.profile.mode===0));
+});
+for(const duplex of ['half','full'])test(duplex+' adaptive new-packet rate changes and recovery decode through actual waveforms',async t=>{
+ const {client,files,a}=await pair(t,{duplex,wave:true},{duplex,wave:true}),seen=new Set();
+ a.options.dropData=index=>{if(index<64&&!seen.has(index)){seen.add(index);return true;}return false;};
+ const bytes=Uint8Array.from({length:240*512},(_,i)=>i%251),settings={...options,spec:{low:2000,high:22000,fft:512,cp:5,mode:5,fec:3}};
+ await client.transact('put',settings,file('rate-wave.bin',bytes));assert.deepEqual(files.uploads.get('rate-wave.bin'),bytes);
+ const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
+ assert.equal(first.get(0),5);assert.ok([...first.values()].includes(4));assert.equal(first.get(239),5);
+});
+
+test('full duplex lost ACKs count once per original packet and recovery can restore the new-packet rate',async t=>{
+ const lost=new Set(),{client,files,a}=await pair(t,{duplex:'full'},{duplex:'full',dropControl:frame=>{
+  if(frame.kind==='ack'&&frame.start<64&&!lost.has(frame.start)){lost.add(frame.start);return true;}return false;
+ }});
+ const bytes=new Uint8Array(240*512),settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ await client.transact('put',settings,file('ack-rate.bin',bytes));assert.deepEqual(files.uploads.get('ack-rate.bin'),bytes);
+ const first=new Map();for(const entry of a.log.filter(x=>x.kind==='data'))if(!first.has(entry.index))first.set(entry.index,entry.profile.mode);
+ assert.equal(lost.size,64);assert.ok([...first.values()].includes(7));assert.equal(first.get(239),8);
+});
+test('a new transfer starts at its original ceiling after an earlier session had downgraded',async t=>{
+ const seen=new Set(),{client,a}=await pair(t,{dropData:index=>{if(!seen.has(index)){seen.add(index);return true;}return false;}});
+ const settings={...options,spec:{...options.spec,mode:8,cp:5,fec:3}};
+ await client.transact('put',settings,file('bad-link.bin',new Uint8Array(128*512)));
+ assert.ok(a.log.some(x=>x.kind==='data'&&x.index===64&&x.profile.mode===7));
+ a.options.dropData=null;a.log=[];
+ await client.transact('put',settings,file('fresh.bin',Uint8Array.of(1)));
+ assert.deepEqual({...a.log.find(x=>x.kind==='data').profile.spec},settings.spec);
+});
+
+test('half-duplex windows accept only 4, 8, 16 and 32 blocks',()=>{
+ const {context}=environment(),validate=vm.runInContext('validateTransferOptions',context);
+ for(const window of [4,8,16,32])assert.equal(validate({...options,window}).window,window);
+ for(const window of [0,1,2,3,5,17,33,4.5,'32'])assert.throws(()=>validate({...options,window}),/参数无效/);
+ assert.equal(validate({...options,duplex:'full',window:undefined}).window,undefined);
+});
+for(const op of ['put','get'])test(op+' sends 512 packets before querying and repairs both halves before starting the next 32-block window',async t=>{
+ const {client,files,a,b}=await pair(t),sender=op==='put'?a:b,receiver=op==='put'?b:a;
+ const missing=new Set([0,255,256,511,600]),lost=new Set();let lostReplies=0;
+ sender.options.dropData=index=>{if(missing.has(index)&&!lost.has(index)){lost.add(index);return true;}return false;};
+ receiver.options.dropControl=frame=>{
+  if(frame.kind==='report'&&frame.start===256&&lostReplies<2){
+   lostReplies++;assert.equal(sender.log.some(x=>x.kind==='data'&&x.index===512),false);return true;
+  }return false;
+ };
+ const bytes=Uint8Array.from({length:700*512},(_,i)=>i%251),settings={...options,window:32,adaptive:false};
+ files.files.set('window32.bin',bytes);
+ const result=await client.transact(op,settings,op==='put'?file('window32.bin',bytes):'window32.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('window32.bin'):Uint8Array.from(result.content),bytes);
+ const firstPoll=sender.log.findIndex(x=>x.kind==='poll'),nextWindow=sender.log.findIndex(x=>x.kind==='data'&&x.index===512);
+ assert.equal(sender.log.slice(0,firstPoll).filter(x=>x.kind==='data').length,512);
+ const polls=sender.log.filter(x=>x.kind==='poll');assert.deepEqual([...new Set(polls.map(x=>x.frame.start))],[0,256,512]);
+ assert.ok(polls.every(x=>x.frame.size<=256&&x.frame.bitmap.length<=32));assert.equal(lostReplies,2);
+ for(const index of [0,255,256,511])assert.equal(sender.log.slice(0,nextWindow).filter(x=>x.kind==='data'&&x.index===index).length,2);
+ const counts=new Map();for(const entry of sender.log.filter(x=>x.kind==='data'))counts.set(entry.index,(counts.get(entry.index)||0)+1);
+ for(const [index,count] of counts)assert.equal(count,missing.has(index)?2:1);
+});
+test('clean half-duplex windows grow from four blocks to 32 blocks and stop growing there',async t=>{
+ const {client,a}=await pair(t);await client.transact('put',{...options,window:4},file('growth32.bin',new Uint8Array(2200*512)));
+ const batches=[];let data=0;
+ for(const entry of a.log){if(entry.kind==='data')data++;else if(entry.kind==='poll'&&data){batches.push(data);data=0;}}
+ assert.deepEqual(batches.slice(0,8),[64,64,128,128,256,256,512,512]);
+ assert.ok(batches.every(count=>count<=512));
+});
+test('32-block windows retain short control framing through actual waveforms',async t=>{
+ const {client,files,a}=await pair(t,{wave:true},{wave:true});let lost=false;
+ a.options.dropData=index=>index===511&&!lost&&(lost=true);
+ const bytes=Uint8Array.from({length:600*512},(_,i)=>i%251);
+ await client.transact('put',{...options,window:32,adaptive:false,spec:{low:2000,high:22000,fft:512,cp:5,mode:5,fec:3}},file('wave32.bin',bytes));
+ assert.deepEqual(files.uploads.get('wave32.bin'),bytes);assert.equal(lost,true);
+ const polls=a.log.filter(x=>x.kind==='poll');assert.ok(polls.some(x=>x.frame.start===256));
+ assert.ok(polls.every(x=>x.frame.short&&x.frame.size<=256));
 });

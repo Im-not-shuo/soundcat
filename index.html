@@ -58,10 +58,10 @@
 <label>循环前缀<select id="cp"><option value="5">1/32</option><option value="4">1/16</option><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
-<label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口并调整补发参数</span></label>
-<p id="window-hint" class="hint">吞吐量优先：默认和自动协商均使用最大 16 块窗口（最多 256 包）。缺包或查询超时不会缩窗，只补发缺失包；手动选小窗口后，开启自动适应可逐步扩大。</p>
-<p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，4096-QAM 补发会依次降为 1024-QAM、256-QAM、64-QAM、16-QAM、QPSK、BPSK。</p>
+<label id="window-label">发送窗口（块）<select id="window"><option>4</option><option>8</option><option selected>16</option><option>32</option></select></label>
+</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口、升降调制与补发参数</span></label>
+<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应可逐步扩大到 32 块，缺包或查询超时不会缩窗。</p>
+<p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，持续高丢包会降低后续新包的调制阶数；连续低丢包时逐级升回初始档位。补发包仍逐级使用更稳健的参数，最近状态显示升降档原因。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="highpass-settings"><div class="row">
@@ -1320,16 +1320,16 @@ class TransferEstimate {
   }
   pause() {if(this.pausedAt===null)this.pausedAt=this.now();}
   resume() {if(this.pausedAt!==null){this.paused+=this.now()-this.pausedAt;this.pausedAt=null;}}
-  sample(done,{confirmed=done,pending=0,frame=this.frame,window=this.window}={}) {
+  sample(done,{confirmed=done,pending=0,frame=this.frame,newFrame=this.frame,window=this.window}={}) {
     this.resume();this.done=Math.max(this.done,Math.min(this.total,done));
     const left=this.total-this.done,round=this.simplex?0:2*CONTACT_SHORT.frame/RATE+2.7;
     const baseline=this.fullDuplex?
-      Math.max(left*this.frame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
-      left*this.frame+pending*frame+Math.ceil((this.total-confirmed)/(window*PACKETS_PER_CHUNK))*round;
+      Math.max(left*newFrame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
+      left*newFrame+pending*frame+Math.ceil((this.total-confirmed)/Math.min(window*PACKETS_PER_CHUNK,SHORT_WINDOW_PACKETS))*round;
     const elapsed=Math.max(0,(this.now()-this.started-this.paused)/1000);
     const measured=this.done?left*elapsed/this.done:baseline;
     return {kind:'transfer',seconds:Math.max(baseline,measured),
-      staleAfter:Math.max(12,3*Math.max(frame,this.frame)+round),
+      staleAfter:Math.max(12,3*Math.max(frame,newFrame)+round),
       note:this.simplex?'按单工播放/接收进度估算':this.fullDuplex?'按双向并行及逐包 ACK 估算，随补发调整':'含查询开销，随补发和实际进度调整'};
   }
 }
@@ -1530,6 +1530,7 @@ const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
 const PROTOCOL_VERSION = 13;
+const HALF_WINDOWS = [4,8,16,32];
 // Survive client-node replacement on this page so a late close reply can still
 // recover a lost final acknowledgement. Refreshing the page clears this cache.
 const recentCloseAcks = new Map();
@@ -1551,7 +1552,7 @@ function validateTransferOptions(value = {}) {
   const duplex=value.duplex??'half';
   if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
   const window = value.window;
-  if ((duplex==='half'&&(!Number.isInteger(window) || window < 1 || window > 16)) || typeof value.adaptive !== 'boolean') throw new Error('传输参数无效。');
+  if ((duplex==='half'&&!HALF_WINDOWS.includes(window)) || typeof value.adaptive !== 'boolean') throw new Error('传输参数无效。');
   // Validate fallback profiles before accepting the session, too.
   transferProfiles(spec, value.adaptive);
   return {spec, ...(duplex==='half'?{window}:{}), adaptive:value.adaptive,duplex};
@@ -1567,32 +1568,70 @@ function validateFileInfo(info) {
   fileReference(info.name);
   return info;
 }
+// Non-overlapping batches of first-attempt outcomes provide hysteresis. Repairs
+// and stale outcomes from an earlier rate must never imply a healthy new rate.
+class AdaptiveRate {
+  constructor(profiles,onChange) {
+    this.profiles=profiles;this.onChange=onChange;this.stage=0;this.generation=0;
+    this.pending=new Map();this.samples=0;this.lost=0;this.bad=0;this.good=0;
+  }
+  get profile(){return this.profiles[this.stage];}
+  begin(index){if(this.profiles.length>1)this.pending.set(index,this.generation);}
+  outcome(index,lost) {
+    const generation=this.pending.get(index);this.pending.delete(index);
+    if(generation===undefined||generation!==this.generation)return;
+    this.samples++;if(lost)this.lost++;
+    if(this.samples<32)return;
+    const loss=this.lost/this.samples;
+    this.bad=loss>=0.25?this.bad+1:0;this.good=loss<=0.05?this.good+1:0;
+    this.samples=0;this.lost=0;
+    const direction=this.bad>=2?1:this.good>=4?-1:0;
+    if(!direction)return;
+    this.bad=0;this.good=0;
+    let next=this.stage+direction;
+    while(next>=0&&next<this.profiles.length&&this.profiles[next].key===this.profile.key)next+=direction;
+    if(next<0||next>=this.profiles.length)return;
+    // Duplicate fallback entries (e.g. QPSK already at FEC 1/2) are one rate.
+    if(direction<0)while(next>0&&this.profiles[next-1].key===this.profiles[next].key)next--;
+    const previous=this.profile;
+    this.stage=next;this.generation++;
+    this.onChange({previous,profile:this.profile,direction,loss});
+  }
+}
 class ReliableTransfer {
   constructor(node, session) {
     this.node=node; this.session=session; this.status=new Uint8Array(session.info.count);
-    this.retries=new Uint8Array(session.info.count); this.seq=randomId() & 65535;
+    this.packetStages=new Uint8Array(session.info.count); this.seq=randomId() & 65535;
+    this.profiles=transferProfiles(session.options.spec,session.options.adaptive);
+    this.rate=new AdaptiveRate(this.profiles,({previous,profile,direction,loss})=>{
+      const label=p=>MODES[p.mode].toUpperCase()+' / 纠错 '+FEC_LABELS[p.fec]+' / 前缀 '+PREFIX_RATIOS[p.spec.cp];
+      this.node.status('自动'+(direction>0?'降档':'升档')+'：后续新包 '+label(previous)+' → '+label(profile)+
+        '；最近一组新包首发未确认率 '+(loss*100).toFixed(1)+'%。');
+    });
     this.window=session.options.window; this.clean=0; this.resent=0;
     this.complete=false; this.sent=0;this.known=0;this.missing=0;
   }
   report() {
     const known = this.known;
-    this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent});
+    this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent,modulation:MODES[this.rate.profile.mode].toUpperCase()});
     this.node.estimate(known===this.status.length?{kind:'transfer',state:'数据已确认，等待会话结束'}:
       this.session.estimate.sample(this.sent,{confirmed:known,
-      pending:this.missing,frame:this.frame,window:this.window}));
+      pending:this.missing,frame:this.frame,newFrame:this.rate.profile.frame/RATE,window:this.window}));
+  }
+  packetProfile(indexes,retry) {
+    let stage=this.rate.stage;
+    if(retry)stage=Math.min(this.profiles.length-1,Math.max(stage,1+Math.max(...indexes.map(i=>this.packetStages[i]))));
+    for(const index of indexes){this.packetStages[index]=stage;if(!retry)this.rate.begin(index);}
+    return this.profiles[stage];
   }
   async send(indexes, retry=false) {
     const s=this.session; aborted(s.abort.signal);
-    const profiles=transferProfiles(s.options.spec,s.options.adaptive);
-    const retryStage=retry ? 1+Math.max(0,...indexes.map(i=>this.retries[i])) : 0;
-    const profile=profiles[Math.min(profiles.length-1,retryStage)];
+    const profile=this.packetProfile(indexes,retry);
     this.frame=profile.frame/RATE;
     await this.node.transport.sendData(s.record,s.info,indexes,profile,s.abort.signal,()=> {
       if (retry) this.resent++; else this.sent++;
       this.report(); this.node.touch(s);
     });
-    // Retries are unlimited; saturate rather than wrapping back to a weaker profile.
-    if (retry) for (const i of indexes) this.retries[i]=Math.min(255,this.retries[i]+1);
   }
   async query(indexes, span) {
     const bitmap=new Uint8Array(Math.ceil(span.size/8));
@@ -1601,11 +1640,12 @@ class ReliableTransfer {
       seq:this.seq=(this.seq+1)&65535,start:span.start,size:span.size,bitmap};
     const response=await this.node.poll(frame,this.session);
     if (response.kind==='complete') {
-      this.complete=true; this.status.fill(1);this.known=this.status.length;this.missing=0; this.report(); return [];
+      this.rate.pending.clear();this.complete=true; this.status.fill(1);this.known=this.status.length;this.missing=0; this.report(); return [];
     }
     const missing=[];
     for (const index of indexes) {
       const absent=getBit(response.bitmap,index-span.start);
+      this.rate.outcome(index,Boolean(absent));
       if(this.status[index]===1)this.known--;if(this.status[index]===2)this.missing--;
       if(absent)this.missing++;else this.known++;
       this.status[index]=absent ? 2 : 1; if (absent) missing.push(index);
@@ -1629,14 +1669,22 @@ class ReliableTransfer {
     let offset=0;
     while (offset<this.status.length && !this.complete) {
       const size=Math.min(this.window*PACKETS_PER_CHUNK,this.status.length-offset);
-      const indexes=Array.from({length:size},(_,i)=>offset+i), span={start:offset,size};
+      const indexes=Array.from({length:size},(_,i)=>offset+i);
       await this.send(indexes);
-      const clean=await this.repair(indexes,span);
+      // A 32-block send window contains 512 packets. Keep each short feedback
+      // bitmap within its 256-packet capacity and finish every part before
+      // allowing any new data from the next send window.
+      let clean=true;
+      for(let at=0;at<size&&!this.complete;at+=SHORT_WINDOW_PACKETS) {
+        const part=indexes.slice(at,at+SHORT_WINDOW_PACKETS);
+        const partClean=await this.repair(part,{start:offset+at,size:part.length});
+        clean=clean&&partClean;
+      }
       if (this.session.options.adaptive) {
         this.clean=clean ? this.clean+1 : 0;
         // Selective repair handles loss without increasing future query overhead.
         // Smaller manually selected windows may grow, but never shrink on loss.
-        if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
+        if (this.clean>=2) { this.window=Math.min(HALF_WINDOWS.at(-1),this.window*2); this.clean=0; }
       }
       offset+=size;
     }
@@ -1653,7 +1701,7 @@ class FullDuplexTransfer extends ReliableTransfer {
   }
   finish() {
     this.complete=true;this.status.fill(1);this.known=this.status.length;this.missing=0;
-    this.inflight.clear();this.wake?.();this.report();
+    this.inflight.clear();this.rate.pending.clear();this.wake?.();this.report();
   }
   acknowledge(frame) {
     const index=frame.start;
@@ -1663,14 +1711,14 @@ class FullDuplexTransfer extends ReliableTransfer {
     else if(frame.received!==1)return;
     else if(frame.kind==='complete') {if(this.next===this.status.length)this.finish();return;}
     else if(frame.kind==='ack') {
+      this.rate.outcome(index,false);
       this.inflight.delete(index);this.status[index]=1;this.known++;
       this.report();
     } else return;
     this.wake?.();
   }
   async packet(index,retry) {
-    const s=this.session,profiles=transferProfiles(s.options.spec,s.options.adaptive);
-    const profile=profiles[Math.min(profiles.length-1,retry?1+this.retries[index]:0)];
+    const s=this.session,profile=this.packetProfile([index],retry);
     // Register before playback: the ACK may arrive while sendData is pending.
     this.inflight.set(index,Infinity);
     const started=performance.now();this.frame=profile.frame/RATE;
@@ -1678,7 +1726,6 @@ class FullDuplexTransfer extends ReliableTransfer {
       if(retry)this.resent++;else this.sent++;
       this.report();this.node.touch(s);
     },{lead:0.02,tail:0});
-    if(retry)this.retries[index]=Math.min(255,this.retries[index]+1);
     if(this.inflight.has(index))this.inflight.set(index,performance.now()+
       (this.node.rpcTimeout??Math.ceil((this.frame+FULL_FLIGHT*FULL_ACK_SECONDS+3)*1000)));
     // Do not produce ACKs faster than the reverse channel can play them.
@@ -1700,6 +1747,7 @@ class FullDuplexTransfer extends ReliableTransfer {
       aborted(this.session.abort.signal);if(this.error)throw this.error;
       const expired=[...this.inflight].find(([,deadline])=>deadline<=performance.now());
       if(expired) {
+        this.rate.outcome(expired[0],true);
         this.node.status('等待逐包 ACK，正在补发未确认包；可取消当前传输。');
         await this.packet(expired[0],true);
       } else if(this.next<this.status.length&&this.inflight.size<FULL_FLIGHT) {
@@ -1870,7 +1918,7 @@ class SoundNode {
   }
   fail(s,error) { if(s.abort.signal.aborted||this.active!==s)return; s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
   async answerPoll(poll,s) {
-    if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
+    if(s.answering || poll.start+poll.size>s.info.count || poll.size>SHORT_WINDOW_PACKETS)return;
     s.answering=true;
     try {
       // Do not acknowledge the last packets before validation/acceptance finishes.
@@ -2879,7 +2927,7 @@ function renderControls(){
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
   $('half-status-hint').hidden=transmissionMode!=='half';
-  $('adaptive-text').textContent=transmissionMode==='full'?'自动调整补发参数':'自动扩大窗口并调整补发参数';
+  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动扩大窗口、升降调制与补发参数';
   if(oneWay||transmissionMode==='full')$('window').disabled=true;
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
@@ -2902,7 +2950,7 @@ function renderControls(){
   $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
-  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
+  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
 async function getNode(){
   if(node)return node;
   const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});

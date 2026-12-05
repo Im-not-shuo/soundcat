@@ -30,7 +30,7 @@ function setup({wakeLock}={}){
 test('mode switching keeps half/full direction settings independent and hides query controls only where unused',async()=>{
  const {elements:e,run}=setup();await Promise.resolve();
  const change=async(id,value)=>{e.get(id).value=value;await e.get(id).listeners.change();};
- e.get('window').value='2';e.get('frequency-low').value='2500';
+ e.get('window').value='4';e.get('frequency-low').value='2500';
  await change('transmission-mode','full');
  assert.equal(e.get('window-label').hidden,true);assert.equal(e.get('window').disabled,true);
  assert.equal(e.get('full-status-hint').hidden,false);assert.equal(e.get('half-status-hint').hidden,true);
@@ -40,7 +40,7 @@ test('mode switching keeps half/full direction settings independent and hides qu
  await change('transmission-mode','half');
  assert.equal(e.get('window-label').hidden,false);assert.equal(e.get('window').disabled,false);
  await change('transfer-direction','download');
- assert.equal(Number(e.get('frequency-low').value),2500);assert.equal(Number(e.get('window').value),2);
+ assert.equal(Number(e.get('frequency-low').value),2500);assert.equal(Number(e.get('window').value),4);
  await change('transmission-mode','full');assert.equal(Number(e.get('frequency-low').value),3000);
  await change('transfer-direction','upload');assert.equal(Number(e.get('frequency-low').value),3500);
  assert.equal(run("transferOptions('put').duplex"),'full');
@@ -101,4 +101,12 @@ test('cancellation UI retains listening while waiting and provides a separate fo
  await e.get('force-stop').listeners.click();
  assert.equal(stopped,true);assert.equal(run('node'),null);assert.equal(e.get('force-stop').hidden,true);
  assert.match(e.get('status').textContent,/未确认对端关闭/);
+});
+
+test('window selector offers 4, 8, 16 and 32 blocks with 16 as default',()=>{
+ const {elements:e,run}=setup();
+ const html=fs.readFileSync(path.join(__dirname,'../tools/index.template.html'),'utf8');
+ const body=/<select id="window">(.*?)<\/select>/.exec(html)[1];
+ assert.deepEqual([...body.matchAll(/<option[^>]*>(\d+)<\/option>/g)].map(m=>Number(m[1])),[4,8,16,32]);
+ assert.equal(run('options().window'),16);e.get('window').value='32';assert.equal(run('options().window'),32);
 });

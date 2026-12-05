@@ -53,10 +53,10 @@
 <label>循环前缀<select id="cp"><option value="5">1/32</option><option value="4">1/16</option><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
-<label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口并调整补发参数</span></label>
-<p id="window-hint" class="hint">吞吐量优先：默认和自动协商均使用最大 16 块窗口（最多 256 包）。缺包或查询超时不会缩窗，只补发缺失包；手动选小窗口后，开启自动适应可逐步扩大。</p>
-<p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，4096-QAM 补发会依次降为 1024-QAM、256-QAM、64-QAM、16-QAM、QPSK、BPSK。</p>
+<label id="window-label">发送窗口（块）<select id="window"><option>4</option><option>8</option><option selected>16</option><option>32</option></select></label>
+</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口、升降调制与补发参数</span></label>
+<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应可逐步扩大到 32 块，缺包或查询超时不会缩窗。</p>
+<p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，持续高丢包会降低后续新包的调制阶数；连续低丢包时逐级升回初始档位。补发包仍逐级使用更稳健的参数，最近状态显示升降档原因。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="highpass-settings"><div class="row">

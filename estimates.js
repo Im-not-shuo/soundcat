@@ -19,16 +19,16 @@ class TransferEstimate {
   }
   pause() {if(this.pausedAt===null)this.pausedAt=this.now();}
   resume() {if(this.pausedAt!==null){this.paused+=this.now()-this.pausedAt;this.pausedAt=null;}}
-  sample(done,{confirmed=done,pending=0,frame=this.frame,window=this.window}={}) {
+  sample(done,{confirmed=done,pending=0,frame=this.frame,newFrame=this.frame,window=this.window}={}) {
     this.resume();this.done=Math.max(this.done,Math.min(this.total,done));
     const left=this.total-this.done,round=this.simplex?0:2*CONTACT_SHORT.frame/RATE+2.7;
     const baseline=this.fullDuplex?
-      Math.max(left*this.frame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
-      left*this.frame+pending*frame+Math.ceil((this.total-confirmed)/(window*PACKETS_PER_CHUNK))*round;
+      Math.max(left*newFrame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
+      left*newFrame+pending*frame+Math.ceil((this.total-confirmed)/Math.min(window*PACKETS_PER_CHUNK,SHORT_WINDOW_PACKETS))*round;
     const elapsed=Math.max(0,(this.now()-this.started-this.paused)/1000);
     const measured=this.done?left*elapsed/this.done:baseline;
     return {kind:'transfer',seconds:Math.max(baseline,measured),
-      staleAfter:Math.max(12,3*Math.max(frame,this.frame)+round),
+      staleAfter:Math.max(12,3*Math.max(frame,newFrame)+round),
       note:this.simplex?'按单工播放/接收进度估算':this.fullDuplex?'按双向并行及逐包 ACK 估算，随补发调整':'含查询开销，随补发和实际进度调整'};
   }
 }

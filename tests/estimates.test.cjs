@@ -70,3 +70,10 @@ test('full duplex ETA overlaps data and ACK costs and retains unconfirmed feedba
  assert.match(model.sample(0).note,/ACK/);
  assert.ok(api.probeSeconds(fast,8,'both',true,true)<api.probeSeconds(fast,8));
 });
+
+test('32-block ETA budgets two short feedback sections for each full send window',()=>{
+ const api=setup(),make=window=>new api.TransferEstimate(1024,spec,window,{now:()=>0});
+ assert.equal(make(32).sample(0).seconds,make(16).sample(0).seconds);
+ assert.ok(make(32).sample(0).seconds<make(8).sample(0).seconds);
+ assert.equal(make(32).sample(512,{confirmed:512}).seconds,make(16).sample(512,{confirmed:512}).seconds);
+});

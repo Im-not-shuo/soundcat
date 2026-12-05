@@ -82,7 +82,7 @@ function renderControls(){
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
   $('half-status-hint').hidden=transmissionMode!=='half';
-  $('adaptive-text').textContent=transmissionMode==='full'?'自动调整补发参数':'自动扩大窗口并调整补发参数';
+  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动扩大窗口、升降调制与补发参数';
   if(oneWay||transmissionMode==='full')$('window').disabled=true;
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
@@ -105,7 +105,7 @@ function renderControls(){
   $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
-  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
+  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
 async function getNode(){
   if(node)return node;
   const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
