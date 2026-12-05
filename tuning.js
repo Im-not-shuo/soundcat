@@ -62,7 +62,7 @@ class AutoNegotiator {
     const seeds=this.ranked().slice(0,2);
     for(const seed of seeds) {
       let best=seed;
-      for(const [field,values] of [['mode',[0,1,2,3]],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
+      for(const [field,values] of [['mode',MODES.map((_,i)=>i)],['fft',FFT_SIZES],['cp',[0,1,2,3]],['fec',[0,1,2,3]]]) {
         const origin=best.spec;
         for(const value of values) {
           const spec={...origin,[field]:value};
@@ -73,7 +73,12 @@ class AutoNegotiator {
       }
     }
     const verified=[];
-    for(const candidate of this.ranked().slice(0,3)) {
+    // Keep modulation diversity: three fast 64-QAM variants must not crowd out
+    // 16-QAM/QPSK when longer trials expose a marginal high-order channel.
+    const modes=new Set(),finalists=this.ranked().filter(candidate=>{
+      if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;
+    }).slice(0,3);
+    for(const candidate of finalists) {
       const check=await this.test(candidate.spec,8);
       if(check.up>=7&&check.down>=7)verified.push(check);
     }

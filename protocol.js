@@ -3,7 +3,7 @@
 const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 5;
+const PROTOCOL_VERSION = 6;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -49,8 +49,8 @@ class ReliableTransfer {
   async send(indexes, retry=false) {
     const s=this.session; aborted(s.abort.signal);
     const profiles=transferProfiles(s.options.spec,s.options.adaptive);
-    const repeated=indexes.some(i=>this.retries[i]>0);
-    const profile=profiles[Math.min(profiles.length-1,retry ? (repeated ? 2 : 1) : 0)];
+    const retryStage=retry ? 1+Math.max(0,...indexes.map(i=>this.retries[i])) : 0;
+    const profile=profiles[Math.min(profiles.length-1,retryStage)];
     await this.node.transport.sendData(s.record,s.info,indexes,profile,s.abort.signal,()=> {
       if (retry) this.resent++; else this.sent++;
       this.report(); this.node.touch(s);

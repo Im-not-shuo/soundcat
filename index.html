@@ -32,10 +32,11 @@
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
-<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option selected>4</option><option>8</option><option>16</option></select></label>
 </div><label class="check"><input id="adaptive" type="checkbox" checked>自动调整窗口和补发参数</label>
+<p class="hint">16-QAM 和 64-QAM 更依赖信号质量，建议先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
 <output id="profile-summary"></output><p class="hint">这些参数由客户端通过固定联络信道告知服务端。频率按 Hz 填写；首次选择较宽频带前，请确认两台设备都能收发该频段。</p></details>
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>

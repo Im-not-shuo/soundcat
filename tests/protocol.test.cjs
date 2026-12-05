@@ -286,3 +286,34 @@ test('manual frequencies above a peer sampling limit are rejected before file da
  await assert.rejects(client.transact('put',{...options,spec:{...options.spec,high:22000}},file('wide.bin',Uint8Array.of(1))),/采样范围/);
  assert.equal(a.log.some(x=>x.kind==='data'),false);
 });
+for(const mode of [4,5])test('QAM mode '+mode+' uploads and downloads through actual waveforms',async t=>{
+ const {client,files}=await pair(t,{wave:true},{wave:true});
+ const settings={...options,spec:{...options.spec,mode,fec:2}},bytes=Uint8Array.from({length:1500},(_,i)=>i%239);
+ await client.transact('put',settings,file('qam.bin',bytes));
+ assert.deepEqual(files.uploads.get('qam.bin'),bytes);files.files.set('qam.bin',bytes);
+ const result=await client.transact('get',settings,'qam.bin');assert.deepEqual(Uint8Array.from(result.content),bytes);
+});
+for(const mode of [4,5])test('QAM mode '+mode+' progressively falls back to BPSK without skipping missing packets',async t=>{
+ const {client,files,a}=await pair(t,{dropData:(index,profile)=>index===5&&profile.mode!==0});
+ const bytes=Uint8Array.from({length:40000},(_,i)=>i%241);
+ await client.transact('put',{...options,spec:{...options.spec,mode,fec:3}},file('fallback-qam.bin',bytes));
+ assert.deepEqual(files.uploads.get('fallback-qam.bin'),bytes);
+ const attempts=a.log.filter(x=>x.kind==='data'&&x.index===5);
+ assert.deepEqual(attempts.map(x=>x.profile.mode),mode===5?[5,4,2,0]:[4,2,0]);
+ assert.ok(attempts.slice(1).every(x=>x.profile.fec===0&&x.profile.spec.cp===3));
+ const next=a.log.findIndex(x=>x.kind==='data'&&x.index===64);
+ assert.equal(a.log.slice(0,next).filter(x=>x.kind==='data'&&x.index===5).length,attempts.length);
+});
+test('automatic tuning can select 64-QAM on a clean link and excludes it on a weak reverse link',async t=>{
+ const {client,b}=await pair(t);
+ const clean=await client.negotiate();assert.equal(clean.options.spec.mode,5);
+ b.options.dropData=(_index,profile)=>profile.mode===5;
+ const weaker=await client.negotiate();assert.equal(weaker.options.spec.mode,4);
+ assert.equal(weaker.down,8);assert.equal(weaker.up,8);
+});
+test('a 64-QAM candidate that fails longer verification does not crowd out working 16-QAM',async()=>{
+ const {api}=environment(),controller=new AbortController();
+ const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.mode===5?0:count,count}),()=>{},controller.signal);
+ const result=await tuner.run(22000);
+ assert.equal(result.options.spec.mode,4);assert.equal(result.down,8);
+});

@@ -4,7 +4,8 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk'];
+const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam'];
+const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -60,6 +61,9 @@ function gcd(a, b) {
 const profiles = new Map();
 const geometries = new Map();
 function getProfile(band, size, cp, mode, fec) {
+  // The legacy configuration word has only two mode bits. QAM is negotiated
+  // explicitly via custom profiles and must never alias a legacy profile ID.
+  if(!Number.isInteger(mode)||mode<0||mode>3)throw new Error('旧版帧不支持此调制方式，请使用协商参数。');
   const geometryId = (((band << 2) | size) << 2) | cp;
   const id = (((geometryId << 2) | mode) << 2) | fec;
   if (profiles.has(id)) return profiles.get(id);
@@ -302,16 +306,41 @@ function trainingSymbol(geometry, differential) {
   return real;
 }
 
+// Square QAM: reflected Gray labels on each axis, unit average complex energy.
+// The array is indexed by the transmitted axis bit label, not amplitude order.
+const QAM_LEVELS = new Map([4,6].map(bits=>{
+  const order=1<<(bits/2),normalization=Math.sqrt(2*(order*order-1)/3);
+  const levels=new Float64Array(order);
+  for(let index=0;index<order;index++)levels[index^(index>>1)]=(2*index+1-order)/normalization;
+  return [bits,levels];
+}));
+function qamAmplitude(bits,offset,axisBits,levels) {
+  let label=0;for(let i=0;i<axisBits;i++)label=(label<<1)|bits[offset+i];
+  return levels[label];
+}
+// Max-log soft metrics: positive means bit zero, as required by the Viterbi decoder.
+function qamMetrics(value,levels,axisBits,weight,soft,offset) {
+  for(let bit=0;bit<axisBits;bit++) {
+    let zero=Infinity,one=Infinity;const mask=1<<(axisBits-bit-1);
+    for(let label=0;label<levels.length;label++) {
+      const distance=(value-levels[label])**2;
+      if(label&mask)one=Math.min(one,distance);else zero=Math.min(zero,distance);
+    }
+    soft[offset+bit]=(one-zero)*weight;
+  }
+}
+
 function modulateSymbol(bits, index, profile, previous) {
   const {geometry, slots, bitsPerCarrier} = profile;
   const real = new Float64Array(geometry.fftSize);
   const imag = new Float64Array(geometry.fftSize);
   const amplitude = bitsPerCarrier === 1 ? 1 : Math.SQRT1_2;
+  const levels=QAM_LEVELS.get(bitsPerCarrier),axisBits=bitsPerCarrier/2;
   geometry.pilots.forEach((bin, i) => putCarrier(real, imag, bin, pilotSign(index, i), 0));
   geometry.data.forEach((bin, i) => {
     const offset = index * slots + bitsPerCarrier * i;
-    const r = bits[offset] ? -amplitude : amplitude;
-    const q = bitsPerCarrier === 2 ? (bits[offset + 1] ? -amplitude : amplitude) : 0;
+    const r = levels ? qamAmplitude(bits,offset,axisBits,levels) : bits[offset] ? -amplitude : amplitude;
+    const q = levels ? qamAmplitude(bits,offset+axisBits,axisBits,levels) : bitsPerCarrier === 2 ? (bits[offset + 1] ? -amplitude : amplitude) : 0;
     if (previous) {
       const a = previous.real[i], b = previous.imag[i];
       previous.real[i] = r * a - q * b;
@@ -662,22 +691,36 @@ function pilotPhase(received, channel, symbol, previous, geometry) {
   return [(y - slope * x) / weight - middle * slope, slope];
 }
 
+// QAM also needs amplitude equalization. Track common per-symbol gain changes
+// against the known pilots, after removing their estimated phase/timing slope.
+function pilotGain(received,channel,symbol,geometry,phase,slope) {
+  let sum=0,power=0;
+  geometry.pilots.forEach((bin,i)=>{
+    if(channel.power[bin]<2*channel.noise[bin])return;
+    const [r,q]=matchedCarrier(received,channel,bin),angle=phase+slope*bin;
+    sum+=pilotSign(symbol,i)*(r*Math.cos(angle)+q*Math.sin(angle));power+=channel.power[bin];
+  });
+  return power&&sum>0 ? Math.max(0.001,Math.min(100,sum/power)) : 1;
+}
+
 function demodulatePacket(samples, start, profile = readConfig(samples, start)) {
   const {geometry, bitsPerCarrier, slots} = profile;
   const training = start + profile.trainingStart + geometry.prefix - geometry.lead;
   const channel = estimateChannel(samples, training, profile);
   const soft = new Float32Array(profile.frameBits);
+  const levels=QAM_LEVELS.get(bitsPerCarrier),axisBits=bitsPerCarrier/2;
   let previous = channel.differential ? channel.reference : null;
   let previousNoise = channel.referenceNoise;
   for (let i = 0; i < profile.dataSymbols; i++) {
     const received = spectrum(samples, training + (i + 2) * geometry.symbol, geometry.fftSize);
     const [phase, slope] = pilotPhase(received, channel, i, previous, geometry);
     const noiseFloor = nullNoise(received, geometry);
+    const gain=levels?pilotGain(received,channel,i,geometry,phase,slope):1;
     geometry.data.forEach((bin, j) => {
       const [r, q] = matchedCarrier(received, previous || channel, bin);
       const angle = phase + slope * bin;
       const cos = Math.cos(angle), sin = Math.sin(angle);
-      const floor = Math.max(channel.noise[bin], channel.power[bin] / 100);
+      const floor = Math.max(channel.noise[bin], channel.power[bin] / (levels?10000:100));
       const noise = Math.max(noiseFloor, floor);
       let weight = 1 / noise;
       if (previous) {
@@ -687,8 +730,15 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
         weight = channel.power[bin] / (noise * priorPower + priorNoise * currentPower + noise * priorNoise);
       }
       const offset = i * slots + bitsPerCarrier * j;
-      soft[offset] = (r * cos + q * sin) * weight;
-      if (bitsPerCarrier === 2) soft[offset + 1] = (q * cos - r * sin) * weight;
+      if(levels) {
+        const power=Math.max(channel.power[bin],1e-12),scale=power*gain;
+        const confidence=power*gain*gain/noise;
+        qamMetrics((r*cos+q*sin)/scale,levels,axisBits,confidence,soft,offset);
+        qamMetrics((q*cos-r*sin)/scale,levels,axisBits,confidence,soft,offset+axisBits);
+      } else {
+        soft[offset] = (r * cos + q * sin) * weight;
+        if (bitsPerCarrier === 2) soft[offset + 1] = (q * cos - r * sin) * weight;
+      }
     });
     if (previous) {
       previous = received;
@@ -923,7 +973,7 @@ function validateSpec(value) {
   const {low, high, fft, cp, mode, fec} = value;
   if (![low, high, fft, cp, mode, fec].every(Number.isInteger) || low < 100 ||
       high > 22000 || low >= high || !FFT_SIZES.includes(fft) || cp < 0 || cp > 3 ||
-      mode < 0 || mode > 3 || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
+      mode < 0 || mode >= MODES.length || fec < 0 || fec > 3) throw new Error('调制参数无效：频率需在 100–22000 Hz 内，且下限小于上限。');
   const bins = Math.floor(high * fft / RATE) - Math.ceil(low * fft / RATE) + 1;
   if (bins < 32) throw new Error('当前频带太窄，至少需要 32 个子载波；请加宽频带或增加 FFT 点数。');
   return {low, high, fft, cp, mode, fec};
@@ -948,7 +998,7 @@ function customProfile(value, short = false) {
     symbol: fftSize + prefix, lead: Math.min(96, Math.floor(prefix / 4))};
   const packetBytes = short ? SHORT_PACKET : PACKET, steps = packetBytes * 8 + 6;
   const coding = codingPositions(steps, PUNCTURE[fec]);
-  const bitsPerCarrier = mode >= 2 ? 2 : 1, slots = data.length * bitsPerCarrier;
+  const bitsPerCarrier = BITS_PER_CARRIER[mode], slots = data.length * bitsPerCarrier;
   const dataSymbols = Math.ceil(coding.count / slots), frameBits = dataSymbols * slots;
   let interleave = 109; while (gcd(interleave, frameBits) !== 1) interleave += 2;
   const frame = TRAINING + (2 + dataSymbols) * geometry.symbol + TRAILING;
@@ -960,7 +1010,7 @@ function customProfile(value, short = false) {
   });
   const p = {key, spec, custom: true, short, legacy: false, mode, fec, geometry, packetBytes, steps,
     coding, bitsPerCarrier, slots, dataSymbols, frameBits, interleave, frame, trainingStart: TRAINING,
-    window: frame - TRAILING - geometry.lead, differential: Boolean(mode & 1), chirp: sweep};
+    window: frame - TRAILING - geometry.lead, differential: mode===1||mode===3, chirp: sweep};
   // Bounded profile cache: requests can advertise arbitrary legal profiles.
   if (customProfiles.size >= 64) customProfiles.delete(customProfiles.keys().next().value);
   customProfiles.set(key, p);
@@ -968,7 +1018,12 @@ function customProfile(value, short = false) {
 }
 function transferProfiles(spec, adaptive) {
   const specs = [validateSpec(spec)];
-  if (adaptive) specs.push({...specs[0], fec: 0}, {...specs[0], cp: 3, mode: specs[0].mode & 1, fec: 0});
+  if (adaptive) {
+    if(specs[0].mode>=4) {
+      const modes=specs[0].mode===5?[4,2,0]:[2,0];
+      for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
+    } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
+  }
   return specs.map(s => customProfile(s));
 }
 function rpcPackets(message) {
