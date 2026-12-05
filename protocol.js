@@ -3,7 +3,7 @@
 const CONTACT_SPEC = Object.freeze({low:2000, high:4000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
 function aborted(signal) { if (signal?.aborted) throw new Error('传输已取消。'); }
 function timeoutFor(profile, frames = 1) { return Math.ceil((profile.frame / RATE * frames + 3) * 1000); }
@@ -24,7 +24,7 @@ function validateFileInfo(info) {
       info.count !== Math.ceil((FILE_HEADER + new TextEncoder().encode(info.name).length + info.size) / PAYLOAD)) {
     throw new Error('文件描述无效。');
   }
-  cachePath(info.name);
+  fileReference(info.name);
   return info;
 }
 class ReliableTransfer {
@@ -110,8 +110,8 @@ class ReliableTransfer {
   }
 }
 class SoundNode {
-  constructor({role,transport,cache=null,onStatus=()=>{},onProgress=()=>{},onCache=()=>{},rpcTimeout=null}) {
-    Object.assign(this,{role,transport,cache,onStatus,onProgress,onCache,rpcTimeout});
+  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onReceived=()=>{},rpcTimeout=null}) {
+    Object.assign(this,{role,transport,files,onStatus,onProgress,onReceived,rpcTimeout});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
   }
@@ -195,12 +195,11 @@ class SoundNode {
   }
   async finishReceive(s,result) {
     if(this.role==='server') {
-      const saved=await this.cache.write(s.info.name,result.content);
-      s.result={saved,size:result.content.length};
-      await Promise.resolve(this.onCache()).catch(()=>{});
+      s.result=await this.files.receive(s.info.name,result.content);
+      await Promise.resolve(this.onReceived()).catch(()=>{});
     } else s.result=result;
     s.status='complete'; if (s.abort.signal.aborted || this.active!==s) return;
-    this.status(this.role==='server' ? '文件已校验并写入缓存：'+s.result.saved : '文件校验成功，正在确认完成。');
+    this.status(this.role==='server' ? '文件已校验，请保存到本机：'+s.result.received : '文件校验成功，正在确认完成。');
   }
   fail(s,error) { s.error=error.message; s.status='failed'; this.status(error.message); }
   async answerPoll(poll,s) {
@@ -248,7 +247,7 @@ class SoundNode {
     if(m.method==='HELLO') {
       if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
       if(!s) {
-        if(!this.cache)throw new Error('服务端尚未设置缓存目录。');
+        if(!this.files)throw new Error('服务端文件列表尚未就绪。');
         if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
         const p=m.params || {}, options=validateTransferOptions(p);
         if(!['list','get','put'].includes(p.op))throw new Error('请求类型无效。');
@@ -260,11 +259,11 @@ class SoundNode {
           } else {
             let name,content;
             if(p.op==='list') {
-              name='files.json'; content=new TextEncoder().encode(JSON.stringify({v:1,files:await this.cache.list()}));
+              name='files.json'; content=new TextEncoder().encode(JSON.stringify({v:1,files:await this.files.list()}));
             } else {
-              const path=cachePath(p.path), file=await this.cache.read(path);
+              const path=fileReference(p.path), file=await this.files.read(path);
               if(file.size>MAX_FILE)throw new Error('该文件超过 8 MiB，无法传输。');
-              name=path.split('/').pop(); content=new Uint8Array(await file.arrayBuffer());
+              name=file.name || path.split('/').pop(); content=new Uint8Array(await file.arrayBuffer());
             }
             s.record=makeFileRecord(name,content);
             s.info=validateFileInfo({id:randomId(),name,size:content.length,count:Math.ceil(s.record.length/PAYLOAD)});
@@ -296,7 +295,7 @@ class SoundNode {
     }
     if(m.method==='STATUS')return {data:{status:s.status,error:s.error,result:s.direction==='receive'?s.result:null}};
     if(m.method==='CLOSE' || m.method==='ABORT') {
-      if(m.method==='CLOSE' && s.direction==='receive' && s.status!=='complete')throw new Error(s.error || '文件尚未写入缓存。');
+      if(m.method==='CLOSE' && s.direction==='receive' && s.status!=='complete')throw new Error(s.error || '文件尚未完成接收。');
       return {data:{closed:true},after:()=>this.release(s,'会话结束，服务端恢复静默监听。')};
     }
     throw new Error('不支持的请求。');
@@ -322,7 +321,7 @@ class SoundNode {
         file={name:fileOrPath.name,size:fileOrPath.size,count:Math.ceil(s.record.length/PAYLOAD)};
       }
       this.status('正在用固定联络信道请求服务端…');
-      const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:cachePath(fileOrPath)}:{})},s);
+      const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:fileReference(fileOrPath)}:{})},s);
       s.info=validateFileInfo(offer.info);
       if(JSON.stringify(validateTransferOptions(offer.options))!==JSON.stringify(s.options))throw new Error('服务端返回了不同的传输参数。');
       if(op==='put' && (s.info.name!==file.name || s.info.size!==file.size || s.info.count!==file.count))throw new Error('服务端返回的文件描述不匹配。');
@@ -338,7 +337,7 @@ class SoundNode {
           if(status.status==='complete'){output=status.result;break;}
           await waitMs(1000);aborted(s.abort.signal);
         }
-        if(!output)throw new Error('未获得服务端写入缓存的确认。');
+        if(!output)throw new Error('未获得服务端接收完成的确认。');
       } else {
         const timeout=Math.max(180000,s.info.count*customProfile(s.options.spec).frame/RATE*1000*12);
         const deadline=Date.now()+timeout;
@@ -351,12 +350,15 @@ class SoundNode {
         if(op==='list') {
           const manifest=JSON.parse(new TextDecoder().decode(output.content));
           if(manifest.v!==1 || !Array.isArray(manifest.files) || manifest.files.length>10000)throw new Error('文件列表格式错误。');
-          for(const entry of manifest.files)if(!Number.isSafeInteger(entry.size)||entry.size<0)throw new Error('文件列表大小无效。');else cachePath(entry.path);
+          for(const entry of manifest.files){
+            if(!Number.isSafeInteger(entry.size)||entry.size<0)throw new Error('文件列表大小无效。');
+            fileReference(entry.path);if(entry.name!==undefined)selectedFileName(entry.name);
+          }
           output=manifest.files;
         }
       }
       await this.call('CLOSE',{},s);
-      this.release(s,op==='put'?'上传成功，服务端已写入缓存。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
+      this.release(s,op==='put'?'上传成功，服务端已接收，请在服务端保存到本机。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
       return output;
     } catch(error) {await this.cancel(error.message);throw error;}
   }

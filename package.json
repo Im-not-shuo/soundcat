@@ -1,1 +1,13 @@
-{"name":"soundcat","version":"0.3.0","private":true,"description":"Client-initiated acoustic file cache","scripts":{"start":"node tools/serve.mjs","test":"node --test tests/*.test.cjs"},"engines":{"node":">=18"}}
+{
+  "name": "soundcat",
+  "version": "0.4.0",
+  "private": true,
+  "description": "Browser-only acoustic sharing of user-selected files",
+  "scripts": {
+    "start": "node tools/serve.mjs",
+    "test": "node --test tests/*.test.cjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
