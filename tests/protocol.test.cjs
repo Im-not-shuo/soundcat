@@ -3,8 +3,8 @@ const {test:nodeTest}=require('node:test');const test=(name,fn)=>nodeTest(name,{
 const fs=require('node:fs');const path=require('node:path');const vm=require('node:vm');
 function environment(){
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,console,setTimeout,clearTimeout,Blob});
- for(const file of ['modem.js','files.js','protocol.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
- const api=vm.runInContext('({SoundNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_SHORT,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
+ for(const file of ['modem.js','files.js','tuning.js','protocol.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
+ const api=vm.runInContext('({SoundNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_SHORT,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
  return {api,context};
 }
 class TestFiles{
@@ -17,6 +17,8 @@ class Transport{
  constructor(api,options={}){this.api=api;this.options=options;this.log=[];this.profiles=[];this.started=false;}
  setProfiles(p){this.profiles=p;}
  async start(receive){this.receive=receive;this.started=true;}
+ capabilities(){return {maxFrequency:this.options.maxFrequency??22000};}
+ assertSpec(spec){if(spec.high>this.capabilities().maxFrequency)throw new Error('所选频率超过本机采样范围');}
  cancel(){}
  async stop(){this.started=false;}
  deliver(packet){if(this.peer.started)this.peer.receive(packet);}
@@ -35,7 +37,7 @@ class Transport{
  }
  async sendData(record,info,indexes,profile,signal,onPlayed){
   for(const index of indexes){if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'data',index,profile});
-   if(!this.options.dropData?.(index)){
+   if(!this.options.dropData?.(index,profile)){
     const block=record.subarray(index*512,(index+1)*512);
     this.deliver(this.options.wave?this.api.demodulatePacket(this.api.modulatePacket(block,info.id,index,info.count,profile),0,profile):{id:info.id,index,count:info.count,block,profile});
    }onPlayed();await Promise.resolve();}
@@ -56,7 +58,7 @@ test('server remains silent until a client asks and returns complete files list'
  assert.equal(b.log.length,0);
  const list=await client.transact('list',options);
  assert.deepEqual(Array.from(list,x=>x.path),['dir/a.txt','b.txt']);assert.equal(server.active,null);assert.equal(server.running,true);
- assert.ok(b.log.filter(x=>x.kind==='rpc').every(x=>x.profile.spec.low===2000&&x.profile.spec.high===4000));
+ assert.ok(b.log.filter(x=>x.kind==='rpc').every(x=>x.profile.spec.low===2000&&x.profile.spec.high===10000));
 });
 test('client downloads selected files file with negotiated arbitrary frequency',async t=>{
  const {files,client,b}=await pair(t);const bytes=Uint8Array.from({length:40000},(_,i)=>i%251);files.files.set('folder/selected.bin',bytes);
@@ -216,4 +218,71 @@ test('real file selection exposes only explicitly selected files and rejects rem
  await client.transact('put',options,file('private-upload.txt',Uint8Array.of(4)));
  assert.equal((await client.transact('list',options)).length,1);assert.equal(selected.received.size,1);
  selected.remove(id);await assert.rejects(client.transact('get',options,id),/已移除/);
+});
+test('automatic tuning selects a bidirectionally working profile within both device limits',async t=>{
+ const {client,server,files,a,b}=await pair(t,{maxFrequency:21000},
+   {maxFrequency:18000,dropData:(_i,p)=>p.spec.high>12000||p.spec.cp<2||p.spec.fec>1||p.spec.mode===3});
+ const result=await client.negotiate();
+ assert.equal(result.maxFrequency,18000);assert.ok(result.options.spec.high<=12000);
+ assert.ok(result.options.spec.cp>=2);assert.ok(result.options.spec.fec<=1);assert.notEqual(result.options.spec.mode,3);
+ assert.equal(result.up,8);assert.equal(result.down,8);assert.ok(result.tested>8);
+ assert.equal(result.options.adaptive,true);assert.equal(files.writes,0);
+ assert.equal(client.active,null);assert.equal(server.active,null);
+ assert.ok([...a.log,...b.log].filter(x=>x.kind==='data').every(x=>x.profile.spec.high<=18000));
+ const bytes=Uint8Array.from({length:2000},(_,i)=>i%241);
+ await client.transact('put',result.options,file('tuned.bin',bytes));
+ assert.deepEqual(files.uploads.get('tuned.bin'),bytes);
+});
+test('no decodable reverse path fails tuning instead of claiming a fast connection',async t=>{
+ const {client,server,files}=await pair(t,{}, {dropData:()=>true});
+ await assert.rejects(client.negotiate(),/没有频段通过双向测试/);
+ assert.equal(files.writes,0);assert.equal(client.active,null);assert.equal(server.active,null);
+});
+test('tuning cancellation releases the session and does not import probe packets as files',async t=>{
+ const {client,server,files,a}=await pair(t);let notified;const began=new Promise(resolve=>{notified=resolve;});
+ a.sendData=async(_record,_info,_indexes,_profile,signal)=>{
+   notified();await new Promise((resolve,reject)=>signal.addEventListener('abort',()=>reject(new Error('传输已取消。')),{once:true}));
+ };
+ const task=assert.rejects(client.negotiate(),/取消/);await began;await client.cancel();await task;
+ assert.equal(client.active,null);assert.equal(server.active,null);assert.equal(files.writes,0);
+});
+test('bidirectional probe packets and contact reports survive real waveform encoding',async t=>{
+ const {api,client,server,files}=await pair(t,{wave:true},{wave:true});
+ const s=client.newSession('1234567812345678',{spec:api.CONTACT_SPEC,window:4,adaptive:false});s.op='tune';client.active=s;
+ await client.start();await client.call('TUNE_BEGIN',{},s);
+ const result=await client.probe({low:16000,high:22000,fft:1024,cp:3,mode:2,fec:1},3,s);
+ assert.deepEqual({...result},{up:3,down:3,count:3});assert.equal(files.writes,0);
+ await client.cancel();assert.equal(server.active,null);
+});
+test('lost tuning replies do not resend a probe train or inflate its score',async t=>{
+ const {api,client,files,a,b}=await pair(t);let lost=false;
+ b.options.dropMessage=m=>{
+  const request=a.log.find(x=>x.kind==='rpc'&&x.message.rid===m.rid)?.message;
+  if(request?.method==='TUNE_DOWN'&&!lost){lost=true;return true;}return false;
+ };
+ const s=client.newSession('1111222233334444',{spec:api.CONTACT_SPEC,window:4,adaptive:false});s.op='tune';client.active=s;
+ await client.start();await client.call('TUNE_BEGIN',{},s);
+ const result=await client.probe(api.CONTACT_SPEC,3,s);
+ assert.equal(result.down,3);assert.equal(lost,true);assert.equal(b.log.filter(x=>x.kind==='data').length,3);
+ assert.equal(files.writes,0);await client.cancel();
+});
+test('tuning accepts only unique valid probe contents for the active profile and id',()=>{
+ const {api}=environment(),p=api.createProbe({spec:api.CONTACT_SPEC,id:4,count:3});
+ const packet={id:4,count:3,index:0,block:p.record.slice(0,512),profile:api.customProfile(api.CONTACT_SPEC)};
+ api.acceptProbe(p,{...packet,id:5});api.acceptProbe(p,{...packet,index:-1});
+ api.acceptProbe(p,{...packet,profile:api.customProfile({...api.CONTACT_SPEC,high:8000})});
+ api.acceptProbe(p,{...packet,block:new Uint8Array(512)});assert.equal(p.seen.size,0);
+ api.acceptProbe(p,packet);api.acceptProbe(p,packet);assert.equal(p.seen.size,1);
+ assert.throws(()=>api.createProbe({spec:api.CONTACT_SPEC,id:4,count:1000}));
+});
+test('longer verification rejects a fast candidate that only passed the short trial',async()=>{
+ const {api}=environment(),controller=new AbortController();
+ const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.fec>0?0:count,count}),()=>{},controller.signal);
+ const result=await tuner.run(22000);
+ assert.equal(result.options.spec.fec,0);assert.equal(result.down,8);
+});
+test('manual frequencies above a peer sampling limit are rejected before file data',async t=>{
+ const {client,a}=await pair(t,{}, {maxFrequency:16000});
+ await assert.rejects(client.transact('put',{...options,spec:{...options.spec,high:22000}},file('wide.bin',Uint8Array.of(1))),/采样范围/);
+ assert.equal(a.log.some(x=>x.kind==='data'),false);
 });

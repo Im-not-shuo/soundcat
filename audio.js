@@ -17,6 +17,14 @@ class AudioTransport {
     const unique=new Map(profiles.map(p=>[p.key,p]));this.specs=[...unique.values()];this.resetReceivers();
   }
   resetReceivers() { this.receivers=this.specs.map(profile=>new Receiver(packet=>{this.onPacket(packet);return false;},profile)); }
+  capabilities() {
+    const contextRate=this.context?.sampleRate||RATE;
+    const inputRate=this.stream?.getAudioTracks()[0]?.getSettings?.().sampleRate || Math.min(contextRate,RATE);
+    return {inputRate,contextRate,maxFrequency:Math.min(22000,Math.floor((Math.min(inputRate,contextRate)/2-1000)/100)*100)};
+  }
+  assertSpec(spec) {
+    if(spec.high>this.capabilities().maxFrequency)throw new Error('所选频率超过本机音频采样率允许的范围，请降低频率或使用自动协商。');
+  }
   async start(onPacket) {
     this.onPacket=onPacket;
     if(this.stream)return;

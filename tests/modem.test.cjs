@@ -133,7 +133,7 @@ test('custom frequency bands and every modulation/FEC combination decode',()=>{
 test('custom full and short frames stream through their explicit receivers',()=>{
  const a=app();
  for(const short of [false,true])assert.equal(a.run(`(()=>{
-  const p=customProfile({low:2000,high:4000,fft:2048,cp:3,mode:0,fec:0},${short});
+  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},${short});
   const frame=${short}?controlPacket({kind:'poll',short:true,id:1,seq:1,start:0,size:64,count:64,bitmap:new Uint8Array(8)}):buildPacket(CUSTOM_MAGIC,1,0,1,Uint8Array.of(42));
   const wave=modulateFrame(frame,p),all=new Float32Array(wave.length+4096);all.set(wave,2048);
   let received=0;const r=new Receiver(()=>{received++;return false;},p);
@@ -162,10 +162,10 @@ test('fragmented requests reassemble out of order and reject duplicate delivery'
 });
 test('parallel bootstrap and negotiated decoders handle alternating full, short and fallback frames',()=>{
  const a=app();const result=a.run(`(()=>{
-  const contact=customProfile({low:2000,high:4000,fft:2048,cp:3,mode:0,fec:0});
+  const contact=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0});
   const short=customProfile(contact.spec,true),data=customProfile({low:2500,high:6500,fft:1024,cp:3,mode:2,fec:0});
   const fallback=customProfile({...data.spec,mode:0});
-  const waves=[modulateFrame(rpcPackets({v:3,type:'request'})[0],contact),
+  const waves=[modulateFrame(rpcPackets({v:5,type:'request'})[0],contact),
     modulatePacket(new Uint8Array(512),55,0,3,data),modulatePacket(new Uint8Array(512),55,1,3,data),
     modulatePacket(Uint8Array.of(42),55,2,3,fallback),
     modulateFrame(controlPacket({kind:'poll',short:true,id:55,seq:7,start:0,size:3,count:3,bitmap:Uint8Array.of(224)}),short)];

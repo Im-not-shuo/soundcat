@@ -1,9 +1,9 @@
 'use strict';
-// This rendezvous channel is intentionally narrow and immutable on both roles.
-const CONTACT_SPEC = Object.freeze({low:2000, high:4000, fft:2048, cp:3, mode:0, fec:0});
+// Both roles use this immutable rendezvous channel, including tuning reports.
+const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -118,7 +118,9 @@ class SoundNode {
   }
   async start() {
     if (this.running) return;
-    this.profiles(); await this.transport.start(packet=>this.receive(packet)); this.running=true;
+    this.profiles(); await this.transport.start(packet=>this.receive(packet));
+    try{this.transport.assertSpec?.(CONTACT_SPEC);}catch(error){await this.transport.stop();throw error;}
+    this.running=true;
     this.status(this.role==='server' ? '服务端静默监听中，等待客户端请求。' : '客户端已准备好。');
   }
   touch(session) {
@@ -127,16 +129,16 @@ class SoundNode {
     this.lease=0;
     // Once START is accepted, only completion, cancellation or an explicit error
     // ends the transfer. Neither side may discard a session during an outage.
-    if(session.started)return;
+    if(session.started&&session.op!=='tune')return;
     const longest=Math.max(...transferProfiles(session.options.spec,session.options.adaptive).map(p=>p.frame/RATE));
-    this.lease=setTimeout(()=>this.release(session,'会话空闲超时，恢复静默监听。'),Math.max(180000,longest*4000));
+    this.lease=setTimeout(()=>this.release(session,'会话空闲超时，恢复静默监听。'),Math.max(180000,longest*(session.op==='tune'?12000:4000)));
   }
   newSession(sid, options) {
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
       started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
   }
   async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_PROFILE,signal); }
-  async call(method, params, session, attempts=3) {
+  async call(method, params, session, attempts=3, responseTimeout=null) {
     const rid=randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
@@ -149,7 +151,7 @@ class SoundNode {
       try {
         await this.emit(message,session.abort.signal);
         if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
-          this.rpcTimeout ?? timeoutFor(CONTACT_PROFILE,4));
+          this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_PROFILE,4));
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
@@ -171,6 +173,7 @@ class SoundNode {
       return;
     }
     const s=this.active;
+    if(s?.op==='tune') { if(!s.abort.signal.aborted)acceptProbe(s.probe,packet); return; }
     if (!s || s.abort.signal.aborted || !s.info || packet.id!==s.info.id || packet.count!==s.info.count) return;
     this.touch(s);
     if (packet.control) {
@@ -255,12 +258,23 @@ class SoundNode {
   }
   async handleRequest(m) {
     let s=this.active;
+    if(m.method==='TUNE_BEGIN') {
+      if(s && (s.sid!==m.sid || s.op!=='tune'))throw new Error('服务端正在处理另一会话，请稍后重试。');
+      if(!s) {
+        if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
+        s=this.newSession(m.sid,{spec:CONTACT_SPEC,window:4,adaptive:false});
+        s.op='tune';s.started=true;s.status='tuning';this.active=s;this.touch(s);
+        this.status('正在与客户端自动协商传输参数。');
+      }
+      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000}};
+    }
     if(m.method==='HELLO') {
       if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
       if(!s) {
         if(!this.files)throw new Error('服务端文件列表尚未就绪。');
         if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
         const p=m.params || {}, options=validateTransferOptions(p);
+        this.transport.assertSpec?.(options.spec);
         if(!['list','get','put'].includes(p.op))throw new Error('请求类型无效。');
         s=this.newSession(m.sid,options); s.op=p.op; this.active=s; this.touch(s);
         this.status('收到客户端请求，正在准备'+(p.op==='list'?'文件列表':p.op==='get'?'下载文件':'接收上传')+'。');
@@ -283,7 +297,7 @@ class SoundNode {
           aborted(s.abort.signal); s.status='ready'; this.profiles(s);
         })();
         try {await s.preparing;}catch(error){this.release(s,'请求失败，恢复静默监听。');throw error;}
-      } else await s.preparing;
+      } else {if(s.op==='tune')throw new Error('正在协商参数。');await s.preparing;}
       return {data:{info:s.info,options:s.options}};
     }
     if(!s || s.sid!==m.sid) {
@@ -292,7 +306,29 @@ class SoundNode {
       throw new Error('会话已结束或不存在。');
     }
     this.touch(s);
+    if(m.method.startsWith('TUNE_')) {
+      if(s.op!=='tune')throw new Error('当前不是参数协商会话。');
+      if(m.method==='TUNE_PREPARE') {
+        if(s.probe?.sending)throw new Error('上一组测试尚未结束。');
+        const probe=createProbe(m.params);this.transport.assertSpec?.(probe.spec);
+        s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false};this.profiles(s);
+        return {data:{ready:true}};
+      }
+      const probe=s.probe;
+      if(!probe || m.params?.id!==probe.id)throw new Error('测试标识不匹配。');
+      if(m.method==='TUNE_UP_RESULT')return {data:{received:probe.seen.size}};
+      if(m.method==='TUNE_DOWN') {
+        if(!probe.task) {
+          probe.sending=true;
+          probe.task=this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{})
+            .finally(()=>{probe.sending=false;});
+        }
+        await probe.task;return {data:{sent:true}};
+      }
+      throw new Error('不支持的协商请求。');
+    }
     if(m.method==='START') {
+      if(s.op==='tune')throw new Error('参数协商不能启动文件传输。');
       if(s.status==='preparing')await s.preparing;
       s.started=true;
       this.touch(s);
@@ -327,6 +363,7 @@ class SoundNode {
     const s=this.newSession(sessionId(),validateTransferOptions(options));this.active=s; s.op=op;
     try {
       await this.start(); let file;
+      this.transport.assertSpec?.(s.options.spec);
       if(op==='put') {
         if(!fileOrPath || fileOrPath.size>MAX_FILE)throw new Error('请选择 8 MiB 以内的文件。');
         s.record=makeFileRecord(fileOrPath.name,new Uint8Array(await fileOrPath.arrayBuffer()));
@@ -370,6 +407,32 @@ class SoundNode {
       this.release(s,op==='put'?'上传成功，服务端已接收，请在服务端保存到本机。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
       return output;
     } catch(error) {await this.cancel(error.message);throw error;}
+  }
+  async probe(spec,count,session) {
+    aborted(session.abort.signal);
+    const probe=createProbe({spec,count,id:randomId()});this.transport.assertSpec?.(probe.spec);
+    session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false};this.profiles(session);
+    await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id},session);
+    await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{});
+    const up=await this.call('TUNE_UP_RESULT',{id:probe.id},session);
+    if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
+    await this.call('TUNE_DOWN',{id:probe.id},session,3,
+      timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_PROFILE,4));
+    return {up:up.received,down:probe.seen.size,count};
+  }
+  async negotiate() {
+    if(this.role!=='client'||this.active)throw new Error('当前不能开始自动协商。');
+    const s=this.newSession(sessionId(),{spec:CONTACT_SPEC,window:4,adaptive:false});s.op='tune';this.active=s;
+    try {
+      await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
+      const remote=await this.call('TUNE_BEGIN',{},s);
+      if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
+      const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
+      const tuner=new AutoNegotiator((spec,count)=>this.probe(spec,count,s),text=>this.status(text),s.abort.signal);
+      const result=await tuner.run(maximum);
+      await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
+      return result;
+    } catch(error){await this.cancel(error.message);throw error;}
   }
   async cancel(reason='传输已取消。') {
     // The UI and the transfer's catch block can cancel concurrently. Both must

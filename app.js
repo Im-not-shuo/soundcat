@@ -22,6 +22,7 @@ function renderControls(){
   for(const button of document.querySelectorAll('[data-remove-shared]'))button.disabled=active;
   $('start-server').disabled=listening||busy;$('stop-server').disabled=!listening;
   $('list-files').disabled=active;$('download-file').disabled=active||!selectedPath;
+  $('auto-negotiate').disabled=active;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
   $('cancel').disabled=!node?.active;
 }
@@ -87,8 +88,22 @@ $('list-files').addEventListener('click',()=>action(()=>request('list')));
 $('download-file').addEventListener('click',()=>action(()=>request('get',selectedPath)));
 $('upload-file').addEventListener('change',renderControls);
 $('upload').addEventListener('click',()=>action(()=>request('put',$('upload-file').files[0])));
+$('auto-negotiate').addEventListener('click',()=>action(async()=>{
+  if(busy)return;busy=true;renderControls();$('negotiation-result').textContent='正在探测，请保持两端设备位置不变…';
+  try {
+    const n=await getNode(),result=await n.negotiate(),settings=result.options;
+    $('frequency-low').value=settings.spec.low;$('frequency-high').value=settings.spec.high;
+    for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
+    $('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
+    $('negotiation-result').textContent='已应用：'+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
+      ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
+      ' · '+settings.window+' 块/窗口。双向复核：上传 '+result.up+'/'+result.count+'，下载 '+result.down+'/'+result.count+
+      '；估计有效速率 '+result.estimatedKbps.toFixed(2)+' kbps（非保证速率）。';
+  }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
+  finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
+}));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();}));
-for(const id of controls)$(id).addEventListener('change',summary);
+for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
 window.addEventListener('pagehide',()=>{node?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
 summary();renderControls();renderShared();renderReceived();

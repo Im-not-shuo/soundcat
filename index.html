@@ -4,13 +4,13 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Soundcat · 声波文件分享</title><link rel="stylesheet" href="style.css">
 <script defer src="modem.js"></script><script defer src="files.js"></script>
-<script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="app.js"></script>
+<script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="app.js"></script>
 </head>
 <body><main>
 <header><p class="eyebrow">SOUNDCAT</p><h1>用声音连接文件</h1>
 <p>服务端选择要共享的本机文件并静默监听，客户端主动请求列表、下载或上传。两台设备之间的文件与请求均通过声音传输。</p></header>
 <section class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
-<p class="hint">联络参数固定：2–4 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。优先保证连接可靠，不需要手动匹配。</p></section>
+<p class="hint">联络参数固定：2–10 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
 <output id="warning" role="alert"></output>
 <section id="server-panel" hidden>
 <h2>服务端共享文件</h2><p>选择本机允许客户端下载的文件。客户端获取的列表仅包含这里选中的文件。</p>
@@ -24,6 +24,9 @@
 </section>
 <section id="client-panel">
 <h2>客户端</h2><p>先让另一台设备开启服务端监听，再请求其文件列表。首次联络较慢，请等候应答。</p>
+<button id="auto-negotiate">自动协商传输参数</button>
+<p class="hint">分频段探测并双向试包，选择通过测试的较快参数。需要数分钟，两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz，实际可用范围取决于设备。</p>
+<output id="negotiation-result" aria-live="polite"></output>
 <details id="data-settings"><summary>正式传输参数</summary><div class="settings">
 <label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
