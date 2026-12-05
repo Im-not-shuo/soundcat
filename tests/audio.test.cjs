@@ -121,3 +121,54 @@ test('simplex playback spectrum starts without microphone access',async()=>{
  await audio.startPlayback();assert.equal(microphoneCalls,0);assert.equal(events[0].input,null);assert.ok(events[0].output);
  await audio.stop();assert.equal(events.at(-1),null);
 });
+
+function inputDeviceSetup({actualDevice='usb-input',settings={},fail=false}={}) {
+ const requests=[],reports=[];let stopped=0,closed=0;
+ const node=()=>({connect(target){return target;},disconnect(){}});
+ const track={label:'USB Audio',getSettings:()=>({deviceId:actualDevice,sampleRate:48000,channelCount:1,
+  echoCancellation:false,noiseSuppression:false,autoGainControl:false,...settings}),addEventListener(){},stop(){stopped++;}};
+ class Context {
+  constructor(){this.sampleRate=44100;this.currentTime=0;this.state='running';this.destination=node();}
+  async resume(){}async close(){closed++;this.state='closed';}
+  createMediaStreamSource(){return node();}createGain(){return {...node(),gain:{value:0}};}
+  createScriptProcessor(){return node();}
+ }
+ const context=vm.createContext({RATE:48000,window:{AudioContext:Context},navigator:{mediaDevices:{async getUserMedia(constraints){
+  requests.push(constraints);if(fail)throw new Error('requested input unavailable');
+  return {getAudioTracks:()=>[track],getTracks:()=>[track]};
+ }}},Receiver:class{},Resampler:class{},aborted(){}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'../audio.js'),'utf8'),context);
+ const api=vm.runInContext('({AudioTransport,inputDescription})',context);
+ const audio=new api.AudioTransport({inputDeviceId:'usb-input',onInput:state=>reports.push(state)});
+ return {api,audio,requests,reports,stopped:()=>stopped,closed:()=>closed};
+}
+
+test('selected USB input is requested exactly and actual capture settings are reported',async()=>{
+ const {api,audio,requests,reports,stopped}=inputDeviceSetup({settings:{noiseSuppression:true,autoGainControl:undefined}});
+ await audio.start(()=>{});
+ assert.equal(requests.length,1);assert.equal(requests[0].audio.deviceId.exact,'usb-input');
+ assert.equal(requests[0].audio.echoCancellation,false);assert.equal(requests[0].audio.noiseSuppression,false);
+ assert.equal(reports[0].label,'USB Audio');assert.equal(reports[0].sampleRate,48000);assert.equal(reports[0].contextRate,44100);
+ assert.match(api.inputDescription(reports[0]),/回声消除 关闭 · 降噪 开启 · 自动增益 未报告/);
+ assert.throws(()=>audio.setInputDevice('phone'),/停止监听/);
+ await audio.stop();assert.equal(reports.at(-1),null);assert.equal(stopped(),1);
+ audio.setInputDevice('');await audio.start(()=>{});assert.equal('deviceId' in requests[1].audio,false);await audio.stop();
+});
+
+test('unavailable selected input never retries with the built-in microphone',async()=>{
+ const {audio,requests,closed}=inputDeviceSetup({fail:true});
+ await assert.rejects(audio.start(()=>{}),/unavailable/);
+ assert.equal(requests.length,1);assert.equal(requests[0].audio.deviceId.exact,'usb-input');
+ assert.equal(audio.stream,null);assert.equal(audio.context,null);assert.equal(closed(),1);
+});
+
+test('a browser reporting a different concrete input is stopped instead of silently continuing',async()=>{
+ const {audio,requests,stopped,closed}=inputDeviceSetup({actualDevice:'phone-mic'});
+ await assert.rejects(audio.start(()=>{}),/未使用所选输入/);
+ assert.equal(requests.length,1);assert.equal(stopped(),1);assert.equal(closed(),1);assert.equal(audio.stream,null);
+});
+
+test('system default aliases may resolve to a concrete device ID',async()=>{
+ const {audio,reports}=inputDeviceSetup();audio.setInputDevice('default');
+ await audio.start(()=>{});assert.equal(reports[0].deviceId,'usb-input');await audio.stop();
+});

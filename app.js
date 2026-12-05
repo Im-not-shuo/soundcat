@@ -9,6 +9,7 @@ const duplexSettings={half:directionSettings,full:{}};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 let estimateTimer=null;
 let pageLeaving=false;
+let lastInputDescription='';
 const screenAwake=new ScreenAwake({onChange:showAwake});
 function showAwake(state){
   $('awake-status').textContent=({idle:'监听或传输期间自动请求保持屏幕常亮。',requesting:'正在请求屏幕常亮…',
@@ -33,6 +34,23 @@ function recoverActivity(){
   }).catch(()=>{showAudioState();log('浏览器未恢复音频，请再次点击恢复；若麦克风已断开，请重新开启监听。');});
 }
 function filterOptions(){return validateHighpass({mode:$('highpass-mode').value,frequency:Number($('highpass-frequency').value)});}
+async function refreshInputDevices() {
+  if(!navigator.mediaDevices?.enumerateDevices)return;
+  const devices=(await navigator.mediaDevices.enumerateDevices()).filter(device=>device.kind==='audioinput');
+  const select=$('input-device'),selected=select.value,items=[];
+  const option=(value,label)=>{const item=document.createElement('option');item.value=value;item.textContent=label;items.push(item);};
+  option('','系统默认输入');
+  for(const [index,device] of devices.entries())if(device.deviceId)
+    option(device.deviceId,device.label||'音频输入 '+(index+1)+'（授权后显示名称）');
+  if(selected&&!devices.some(device=>device.deviceId===selected))option(selected,'此前选择的输入（当前未列出，请重新选择）');
+  select.replaceChildren(...items);select.value=selected;
+}
+function showInput(state) {
+  if(!state){$('input-device-status').textContent='输入已停止。'+(lastInputDescription?'上次：'+lastInputDescription:'');return;}
+  lastInputDescription=inputDescription(state);$('input-device-status').textContent=lastInputDescription;
+  log(lastInputDescription);
+  refreshInputDevices().catch(()=>{});
+}
 function showFilter(state) {
   const label=state.mode==='off'?'高通已关闭':'手动高通'+' · '+
     (state.cutoff?state.cutoff+' Hz':'旁路')+(state.active?'':'（未监听）');
@@ -87,6 +105,9 @@ function renderControls(){
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
   const playbackOnly=oneWay&&$('simplex-role').value==='send';
+  $('input-device-settings').hidden=playbackOnly;
+  $('input-device').disabled=active||listening||playbackOnly;
+  $('refresh-input-devices').disabled=active||listening||playbackOnly;
   $('highpass-mode').disabled=active||listening||playbackOnly;
   $('highpass-frequency-label').hidden=$('highpass-mode').value!=='manual';
   $('highpass-frequency').disabled=active||listening||playbackOnly||$('highpass-mode').value!=='manual';
@@ -108,15 +129,16 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
   node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
+  simplex.transport.setInputDevice($('input-device').value);
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
@@ -152,6 +174,23 @@ function renderRemote(){
   renderControls();
 }
 async function action(fn){try{await fn();}catch(error){log(error.message);}finally{renderControls();}}
+$('refresh-input-devices').addEventListener('click',()=>action(async()=>{
+  if(busy||node?.running||simplex?.running)return;
+  if(!navigator.mediaDevices?.getUserMedia||!navigator.mediaDevices.enumerateDevices)
+    throw new Error('当前浏览器无法列出音频输入，请使用 HTTPS 页面和支持麦克风权限的浏览器。');
+  busy=true;renderControls();let stream;
+  try {
+    stream=await navigator.mediaDevices.getUserMedia(inputConstraints());
+    await refreshInputDevices();
+    $('input-device-status').textContent='设备列表已刷新，请选择与其他 App 相同的输入，再开始监听。';
+  } finally{stream?.getTracks().forEach(track=>track.stop());busy=false;}
+}));
+$('input-device').addEventListener('change',()=>action(async()=>{
+  const id=$('input-device').value;node?.transport.setInputDevice(id);simplex?.transport.setInputDevice(id);
+  $('input-device-status').textContent='输入选择已更改，下次开启监听时生效。';
+}));
+navigator.mediaDevices?.addEventListener?.('devicechange',()=>refreshInputDevices().catch(()=>{}));
+refreshInputDevices().catch(()=>{});
 $('role').addEventListener('change',()=>action(async()=>{if(node)await node.stop();node=null;await renderShared();renderReceived();}));
 $('share-files').addEventListener('change',()=>action(async()=>{
   try{if(busy||node?.active)throw new Error('传输期间不能修改共享列表，请会话结束后重试。');

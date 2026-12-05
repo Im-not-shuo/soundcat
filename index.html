@@ -64,6 +64,11 @@
 <p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，持续高丢包会降低后续新包的调制阶数；连续低丢包时逐级升回初始档位。补发包仍逐级使用更稳健的参数，最近状态显示升降档原因。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
+<div id="input-device-settings"><div class="row">
+<label>音频输入设备<select id="input-device"><option value="">系统默认输入</option></select></label>
+<button id="refresh-input-devices">检测输入设备</button></div>
+<p id="input-device-status" class="hint">尚未开启输入。外接声卡或耳机请先检测并选择对应设备。</p>
+<p class="hint">检测会申请麦克风权限，列出浏览器可用的输入。监听期间不能切换；下方显示浏览器实际报告的设备和采集设置。</p></div>
 <div id="highpass-settings"><div class="row">
 <label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="manual">手动设置截止频率</option></select></label>
 <label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
@@ -76,14 +81,14 @@
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
 <output id="time-estimate" hidden></output>
 <div class="spectrum-grid">
-<figure class="spectrum-plot"><figcaption>输入频谱 · 麦克风原始信号</figcaption>
+<figure class="spectrum-plot"><figcaption>输入频谱 · 浏览器输入（高通前）</figcaption>
 <canvas id="input-spectrum" width="720" height="360" role="img" aria-label="麦克风实时频谱，横轴为频率，纵轴为 dBFS">麦克风实时频谱</canvas>
 <p id="input-spectrum-status" class="hint">输入未开启</p></figure>
 <figure class="spectrum-plot"><figcaption>输出频谱 · 本机播放</figcaption>
 <canvas id="output-spectrum" width="720" height="360" role="img" aria-label="本机播放实时频谱，横轴为频率，纵轴为 dBFS">本机播放实时频谱</canvas>
 <p id="output-spectrum-status" class="hint">输出未开启</p></figure>
 </div>
-<p class="hint">开始监听或播放后自动刷新。输入青线为原始信号，开启高通时紫线为滤波后的解调输入；输出显示应用调整音量后的播放信号。dBFS 为数字信号电平，不代表实际声压。单工发送仅开启输出频谱。</p>
+<p class="hint">开始监听或播放后自动刷新。输入青线为浏览器交给网页的信号，可能已经过系统处理；开启高通时紫线为滤波后的解调输入。输出显示应用调整音量后的播放信号。两图的幅度不必相同，可核对有无信号及主要频段。dBFS 为数字信号电平，不代表实际声压。单工发送仅开启输出频谱。</p>
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <p id="full-status-hint" class="hint" hidden>两端均选择全双工，并使用双向互不干扰的硬件。协商测试同时收发；列表、上传和下载边发数据边收逐包 ACK，超时仅补发未确认包。全双工不使用查询窗口；可随时取消。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
@@ -2430,6 +2435,19 @@ class SoundNode {
 <script>
 // Source: audio.js
 'use strict';
+function inputConstraints(deviceId='') {
+  return {audio:{channelCount:{ideal:1},
+    echoCancellation:false,noiseSuppression:false,autoGainControl:false,
+    ...(deviceId?{deviceId:{exact:deviceId}}:{})}};
+}
+function inputDescription(state) {
+  const hz=value=>Number.isFinite(value)?value+' Hz':'未报告';
+  const flag=value=>value===false?'关闭':value===true?'开启':typeof value==='string'?value:'未报告';
+  return '浏览器报告输入：'+(state.label||'未提供设备名称')+
+    ' · 采集 '+hz(state.sampleRate)+' · 音频处理 '+hz(state.contextRate)+
+    ' · 回声消除 '+flag(state.echoCancellation)+' · 降噪 '+flag(state.noiseSuppression)+
+    ' · 自动增益 '+flag(state.autoGainControl);
+}
 function validateHighpass(value={mode:'off',frequency:300}) {
   if(!value||!['off','manual'].includes(value.mode)||
     (value.mode==='manual'&&(!Number.isFinite(value.frequency)||value.frequency<10||value.frequency>2000))) {
@@ -2447,7 +2465,8 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',onInput=()=>{}}={}) {
+    this.inputDeviceId=inputDeviceId;this.onInput=onInput;
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
@@ -2463,6 +2482,15 @@ class AudioTransport {
     const settings=validateHighpass(value);
     if(this.input)throw new Error('请先停止监听，再修改高通滤波设置。');
     this.highpass=settings;this.updateHighpass();
+  }
+  setInputDevice(deviceId) {
+    if(this.stream)throw new Error('请先停止监听，再切换输入设备。');
+    this.inputDeviceId=deviceId;
+  }
+  inputState() {
+    const track=this.stream?.getAudioTracks()[0];
+    if(!track)return null;
+    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate};
   }
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
@@ -2534,9 +2562,11 @@ class AudioTransport {
     // Called directly from the user's start/request click to unlock Safari audio.
     const resumed=this.context.resume();
     try {
-      this.stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:{ideal:1},
-        echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId));
       await resumed;
+      const actualDevice=this.stream.getAudioTracks()[0]?.getSettings?.().deviceId;
+      if(this.inputDeviceId&&!['default','communications'].includes(this.inputDeviceId)&&actualDevice&&actualDevice!==this.inputDeviceId)
+        throw new Error('浏览器未使用所选输入设备，请检查 USB 连接或更换浏览器。');
       const ctx=this.context;
       this.input=ctx.createMediaStreamSource(this.stream);this.silent=ctx.createGain();this.silent.gain.value=0;
       this.resampler=new Resampler(ctx.sampleRate);this.resetReceivers();
@@ -2564,6 +2594,7 @@ class AudioTransport {
       capture.connect(this.processor).connect(this.silent).connect(ctx.destination);
       this.startSpectrum();
       this.updateHighpass();
+      this.onInput(this.inputState());
       this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
     } catch(error){await this.stop();throw error;}
   }
@@ -2618,6 +2649,7 @@ class AudioTransport {
   async stop(){
     this.cancel();const stream=this.stream;this.stream=null;
     this.onSpectrum(null);
+    this.onInput(null);
     if(this.processor){if(this.processor.port)this.processor.port.onmessage=null;else this.processor.onaudioprocess=null;this.processor.disconnect();}
     this.input?.disconnect();this.silent?.disconnect();stream?.getTracks().forEach(track=>track.stop());
     this.highpassNode?.disconnect();this.highpassNode=null;
@@ -2860,6 +2892,7 @@ const duplexSettings={half:directionSettings,full:{}};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 let estimateTimer=null;
 let pageLeaving=false;
+let lastInputDescription='';
 const screenAwake=new ScreenAwake({onChange:showAwake});
 function showAwake(state){
   $('awake-status').textContent=({idle:'监听或传输期间自动请求保持屏幕常亮。',requesting:'正在请求屏幕常亮…',
@@ -2884,6 +2917,23 @@ function recoverActivity(){
   }).catch(()=>{showAudioState();log('浏览器未恢复音频，请再次点击恢复；若麦克风已断开，请重新开启监听。');});
 }
 function filterOptions(){return validateHighpass({mode:$('highpass-mode').value,frequency:Number($('highpass-frequency').value)});}
+async function refreshInputDevices() {
+  if(!navigator.mediaDevices?.enumerateDevices)return;
+  const devices=(await navigator.mediaDevices.enumerateDevices()).filter(device=>device.kind==='audioinput');
+  const select=$('input-device'),selected=select.value,items=[];
+  const option=(value,label)=>{const item=document.createElement('option');item.value=value;item.textContent=label;items.push(item);};
+  option('','系统默认输入');
+  for(const [index,device] of devices.entries())if(device.deviceId)
+    option(device.deviceId,device.label||'音频输入 '+(index+1)+'（授权后显示名称）');
+  if(selected&&!devices.some(device=>device.deviceId===selected))option(selected,'此前选择的输入（当前未列出，请重新选择）');
+  select.replaceChildren(...items);select.value=selected;
+}
+function showInput(state) {
+  if(!state){$('input-device-status').textContent='输入已停止。'+(lastInputDescription?'上次：'+lastInputDescription:'');return;}
+  lastInputDescription=inputDescription(state);$('input-device-status').textContent=lastInputDescription;
+  log(lastInputDescription);
+  refreshInputDevices().catch(()=>{});
+}
 function showFilter(state) {
   const label=state.mode==='off'?'高通已关闭':'手动高通'+' · '+
     (state.cutoff?state.cutoff+' Hz':'旁路')+(state.active?'':'（未监听）');
@@ -2938,6 +2988,9 @@ function renderControls(){
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
   const playbackOnly=oneWay&&$('simplex-role').value==='send';
+  $('input-device-settings').hidden=playbackOnly;
+  $('input-device').disabled=active||listening||playbackOnly;
+  $('refresh-input-devices').disabled=active||listening||playbackOnly;
   $('highpass-mode').disabled=active||listening||playbackOnly;
   $('highpass-frequency-label').hidden=$('highpass-mode').value!=='manual';
   $('highpass-frequency').disabled=active||listening||playbackOnly||$('highpass-mode').value!=='manual';
@@ -2959,15 +3012,16 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
   node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
+  simplex.transport.setInputDevice($('input-device').value);
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
@@ -3003,6 +3057,23 @@ function renderRemote(){
   renderControls();
 }
 async function action(fn){try{await fn();}catch(error){log(error.message);}finally{renderControls();}}
+$('refresh-input-devices').addEventListener('click',()=>action(async()=>{
+  if(busy||node?.running||simplex?.running)return;
+  if(!navigator.mediaDevices?.getUserMedia||!navigator.mediaDevices.enumerateDevices)
+    throw new Error('当前浏览器无法列出音频输入，请使用 HTTPS 页面和支持麦克风权限的浏览器。');
+  busy=true;renderControls();let stream;
+  try {
+    stream=await navigator.mediaDevices.getUserMedia(inputConstraints());
+    await refreshInputDevices();
+    $('input-device-status').textContent='设备列表已刷新，请选择与其他 App 相同的输入，再开始监听。';
+  } finally{stream?.getTracks().forEach(track=>track.stop());busy=false;}
+}));
+$('input-device').addEventListener('change',()=>action(async()=>{
+  const id=$('input-device').value;node?.transport.setInputDevice(id);simplex?.transport.setInputDevice(id);
+  $('input-device-status').textContent='输入选择已更改，下次开启监听时生效。';
+}));
+navigator.mediaDevices?.addEventListener?.('devicechange',()=>refreshInputDevices().catch(()=>{}));
+refreshInputDevices().catch(()=>{});
 $('role').addEventListener('change',()=>action(async()=>{if(node)await node.stop();node=null;await renderShared();renderReceived();}));
 $('share-files').addEventListener('change',()=>action(async()=>{
   try{if(busy||node?.active)throw new Error('传输期间不能修改共享列表，请会话结束后重试。');

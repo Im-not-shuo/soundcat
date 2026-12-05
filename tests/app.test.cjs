@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
-function setup({wakeLock}={}){
+function setup({wakeLock,mediaDevices={getUserMedia(){}}}={}){
  const html=fs.readFileSync(path.join(__dirname,'../tools/index.template.html'),'utf8'),elements=new Map();
  class Element {
   constructor(){this.value='';this.files=[];this.children=[];this.listeners={};}
@@ -21,7 +21,7 @@ function setup({wakeLock}={}){
   elements.set(id,node);
  }
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,Blob,URL,setTimeout,clearTimeout,setInterval,clearInterval,
-  window:{isSecureContext:true,addEventListener(){}},navigator:{wakeLock,mediaDevices:{getUserMedia(){}}},
+  window:{isSecureContext:true,addEventListener(){}},navigator:{wakeLock,mediaDevices},
   document:{addEventListener(){},getElementById:id=>{assert.ok(elements.has(id),'missing DOM element '+id);return elements.get(id);},
    createElement:()=>new Element(),querySelectorAll:()=>[]}});
  for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','audio.js','simplex.js','spectrum.js','awake.js','app.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
@@ -109,4 +109,34 @@ test('window selector offers 4, 8, 16 and 32 blocks with 16 as default',()=>{
  const body=/<select id="window">(.*?)<\/select>/.exec(html)[1];
  assert.deepEqual([...body.matchAll(/<option[^>]*>(\d+)<\/option>/g)].map(m=>Number(m[1])),[4,8,16,32]);
  assert.equal(run('options().window'),16);e.get('window').value='32';assert.equal(run('options().window'),32);
+});
+
+test('input picker requests permission only on detection, preserves selection and configures both modes',async()=>{
+ let asked=0,stopped=0;let devices=[{kind:'audioinput',deviceId:'phone',label:'Phone mic'},
+  {kind:'audioinput',deviceId:'usb',label:'USB Audio'},{kind:'audiooutput',deviceId:'speaker',label:'Speaker'}];
+ const mediaDevices={async enumerateDevices(){return devices;},async getUserMedia(){asked++;return {getTracks:()=>[{stop(){stopped++;}}]};}};
+ const {elements:e,run}=setup({mediaDevices});await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(asked,0);assert.deepEqual(e.get('input-device').children.map(x=>x.value),['','phone','usb']);
+ await e.get('refresh-input-devices').listeners.click();assert.equal(asked,1);assert.equal(stopped,1);
+ e.get('input-device').value='usb';await e.get('input-device').listeners.change();
+ const node=await run('getNode()');assert.equal(node.transport.inputDeviceId,'usb');
+ const simplex=run('getSimplex()');assert.equal(simplex.transport.inputDeviceId,'usb');
+ node.running=true;run('renderControls()');
+ assert.equal(e.get('input-device').disabled,true);assert.equal(e.get('refresh-input-devices').disabled,true);
+ await e.get('refresh-input-devices').listeners.click();assert.equal(asked,1);
+ node.running=false;devices=devices.filter(x=>x.deviceId!=='usb');await run('refreshInputDevices()');
+ assert.equal(e.get('input-device').value,'usb');assert.match(e.get('input-device').children.at(-1).textContent,/当前未列出/);
+ e.get('input-device').value='phone';await e.get('input-device').listeners.change();
+ assert.equal(node.transport.inputDeviceId,'phone');assert.equal(simplex.transport.inputDeviceId,'phone');
+ e.get('transmission-mode').value='simplex';await e.get('transmission-mode').listeners.change();
+ assert.equal(e.get('input-device-settings').hidden,true);
+});
+
+test('input detection releases its temporary stream and unlocks controls after enumeration fails',async()=>{
+ let stopped=0;
+ const mediaDevices={async enumerateDevices(){throw new Error('enumeration failed');},async getUserMedia(){return {getTracks:()=>[{stop(){stopped++;}}]};}};
+ const {elements:e,run}=setup({mediaDevices});await new Promise(resolve=>setImmediate(resolve));
+ await e.get('refresh-input-devices').listeners.click();
+ assert.equal(stopped,1);assert.equal(run('busy'),false);assert.equal(e.get('refresh-input-devices').disabled,false);
+ assert.match(e.get('status').textContent,/enumeration failed/);
 });

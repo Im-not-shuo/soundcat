@@ -1,4 +1,17 @@
 'use strict';
+function inputConstraints(deviceId='') {
+  return {audio:{channelCount:{ideal:1},
+    echoCancellation:false,noiseSuppression:false,autoGainControl:false,
+    ...(deviceId?{deviceId:{exact:deviceId}}:{})}};
+}
+function inputDescription(state) {
+  const hz=value=>Number.isFinite(value)?value+' Hz':'未报告';
+  const flag=value=>value===false?'关闭':value===true?'开启':typeof value==='string'?value:'未报告';
+  return '浏览器报告输入：'+(state.label||'未提供设备名称')+
+    ' · 采集 '+hz(state.sampleRate)+' · 音频处理 '+hz(state.contextRate)+
+    ' · 回声消除 '+flag(state.echoCancellation)+' · 降噪 '+flag(state.noiseSuppression)+
+    ' · 自动增益 '+flag(state.autoGainControl);
+}
 function validateHighpass(value={mode:'off',frequency:300}) {
   if(!value||!['off','manual'].includes(value.mode)||
     (value.mode==='manual'&&(!Number.isFinite(value.frequency)||value.frequency<10||value.frequency>2000))) {
@@ -16,7 +29,8 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',onInput=()=>{}}={}) {
+    this.inputDeviceId=inputDeviceId;this.onInput=onInput;
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
@@ -32,6 +46,15 @@ class AudioTransport {
     const settings=validateHighpass(value);
     if(this.input)throw new Error('请先停止监听，再修改高通滤波设置。');
     this.highpass=settings;this.updateHighpass();
+  }
+  setInputDevice(deviceId) {
+    if(this.stream)throw new Error('请先停止监听，再切换输入设备。');
+    this.inputDeviceId=deviceId;
+  }
+  inputState() {
+    const track=this.stream?.getAudioTracks()[0];
+    if(!track)return null;
+    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate};
   }
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
@@ -103,9 +126,11 @@ class AudioTransport {
     // Called directly from the user's start/request click to unlock Safari audio.
     const resumed=this.context.resume();
     try {
-      this.stream=await navigator.mediaDevices.getUserMedia({audio:{channelCount:{ideal:1},
-        echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId));
       await resumed;
+      const actualDevice=this.stream.getAudioTracks()[0]?.getSettings?.().deviceId;
+      if(this.inputDeviceId&&!['default','communications'].includes(this.inputDeviceId)&&actualDevice&&actualDevice!==this.inputDeviceId)
+        throw new Error('浏览器未使用所选输入设备，请检查 USB 连接或更换浏览器。');
       const ctx=this.context;
       this.input=ctx.createMediaStreamSource(this.stream);this.silent=ctx.createGain();this.silent.gain.value=0;
       this.resampler=new Resampler(ctx.sampleRate);this.resetReceivers();
@@ -133,6 +158,7 @@ class AudioTransport {
       capture.connect(this.processor).connect(this.silent).connect(ctx.destination);
       this.startSpectrum();
       this.updateHighpass();
+      this.onInput(this.inputState());
       this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
     } catch(error){await this.stop();throw error;}
   }
@@ -187,6 +213,7 @@ class AudioTransport {
   async stop(){
     this.cancel();const stream=this.stream;this.stream=null;
     this.onSpectrum(null);
+    this.onInput(null);
     if(this.processor){if(this.processor.port)this.processor.port.onmessage=null;else this.processor.onaudioprocess=null;this.processor.disconnect();}
     this.input?.disconnect();this.silent?.disconnect();stream?.getTracks().forEach(track=>track.stop());
     this.highpassNode?.disconnect();this.highpassNode=null;
