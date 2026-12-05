@@ -34,7 +34,7 @@ const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
 const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
-const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT'];
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
@@ -1088,7 +1088,7 @@ function parseTunePacket(packet) {
   const m={v:b[0],type:b[2]&1?'response':'request',sid,rid:h.getUint32(4,true),method,compact:true,fast:Boolean(b[2]&2)};
   if(m.type==='response') {
     m.ok=true;m.data=method==='TUNE_BEGIN'?{maxFrequency:f.getUint16(12,true)}:
-      method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:b[12]}:{closed:true};
+      method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:b[12]}:method==='CLOSE'?{closing:true}:{closed:true};
   } else {
     m.params={};
     if(method==='TUNE_PREPARE') {

@@ -4,7 +4,10 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 10;
+const PROTOCOL_VERSION = 11;
+// Survive client-node replacement on this page so a late close reply can still
+// recover a lost final acknowledgement. Refreshing the page clears this cache.
+const recentCloseAcks = new Map();
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -118,6 +121,7 @@ class SoundNode {
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
     this.answeringRequests=new Set();
+    this.clientClosing=null;
   }
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
@@ -142,6 +146,7 @@ class SoundNode {
     if (this.role!=='server' || this.active!==session) return;
     clearTimeout(this.lease);
     this.lease=0;
+    if(session.closing)return;
     // Once START is accepted, only completion, cancellation or an explicit error
     // ends the transfer. Neither side may discard a session during an outage.
     if(session.started&&session.op!=='tune')return;
@@ -155,13 +160,13 @@ class SoundNode {
   async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
-    const rid=randomId(), key=session.sid+':'+rid;
+    const rid=method==='CLOSE'&&this.clientClosing?.session===session?this.clientClosing.rid:randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
       aborted(session.abort.signal);
-      if(session.op==='tune') {
+      if(session.op==='tune'||method==='CLOSE') {
         if(attempt)session.fast=false;
-        Object.assign(message,{compact:true,fast:session.fast!==false});
+        Object.assign(message,{compact:true,fast:session.op==='tune'&&session.fast!==false});
       }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
@@ -271,8 +276,26 @@ class SoundNode {
     if(!m || m.v!==PROTOCOL_VERSION || !/^[0-9a-f]{16}$/.test(m.sid) ||
       !Number.isInteger(m.rid) || m.rid<0 || m.rid>0xffffffff)return;
     const key=m.sid+':'+m.rid;
-    if(m.type==='response') { const p=this.pending.get(key); if(p)p.resolve(m); return; }
+    if(this.role==='client'&&m.type==='request'&&m.method==='CLOSE_FIN') {
+      const c=this.clientClosing;
+      if(c&&c.session.sid===m.sid&&c.rid===m.rid) {
+        c.fast=Boolean(m.fast);clearTimeout(c.timer);
+        // FIN also proves that the close request was accepted if step 2 was lost.
+        this.pending.get(key)?.resolve({ok:true,data:{closing:true}});
+        this.sendCloseAck(c).catch(c.reject);
+      } else {
+        const receipt=recentCloseAcks.get(key);
+        if(receipt)await this.emit({...receipt,fast:Boolean(m.fast)});
+      }
+      return;
+    }
+    if(m.type==='response') {const p=this.pending.get(key);if(p)p.resolve(m);return;}
     if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
+    if(m.method==='CLOSE_ACK') {
+      const s=this.active;
+      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent)this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');
+      return;
+    }
     if(this.answeringRequests.has(key))return;
     this.answeringRequests.add(key);
     try {
@@ -282,9 +305,11 @@ class SoundNode {
       this.responses.set(key,this.handleRequest(m).catch(error=>({data:null,error:error.message})));
     }
     const result=await this.responses.get(key);
-    await this.emit({v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
+    const reply={v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
       ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
-      ...(result.error?{error:result.error}:{data:result.data})});
+      ...(result.error?{error:result.error}:{data:result.data})};
+    if(m.method==='CLOSE'&&!result.error&&this.active?.sid===m.sid&&this.active.closing)await this.sendCloseReply(this.active,reply);
+    else await this.emit(reply);
     if(result.after)result.after();
     } finally {this.answeringRequests.delete(key);}
   }
@@ -338,6 +363,7 @@ class SoundNode {
       throw new Error('会话已结束或不存在。');
     }
     this.touch(s);
+    if(s.closing&&!['CLOSE','ABORT','STATUS'].includes(m.method))throw new Error('会话正在关闭，等待最终确认。');
     if(m.method.startsWith('TUNE_')) {
       if(s.op!=='tune')throw new Error('当前不是参数协商会话。');
       if(m.method==='TUNE_PREPARE') {
@@ -375,14 +401,86 @@ class SoundNode {
       }};
     }
     if(m.method==='STATUS')return {data:{status:s.status,error:s.error,result:s.direction==='receive'?s.result:null}};
-    if(m.method==='CLOSE' || m.method==='ABORT') {
-      if(m.method==='CLOSE' && s.direction==='receive' && s.status!=='complete')throw new Error(s.error || '文件尚未完成接收。');
+    if(m.method==='CLOSE') {
+      if(s.direction==='receive' && s.status!=='complete')throw new Error(s.error || '文件尚未完成接收。');
+      if(s.closing&&s.closing.rid!==m.rid)throw new Error('关闭请求标识不匹配。');
+      if(!s.closing) {
+        s.closing={rid:m.rid,timer:0,sending:false};clearTimeout(this.lease);this.lease=0;
+        // A verified receiver's CLOSE also confirms completion if its last
+        // COMPLETE bitmap was lost. Stop the sender's outstanding query.
+        if(this.pollWait?.session===s)this.pollWait.resolve({...this.pollWait.frame,kind:'complete'});
+        this.status('收到关闭请求，等待客户端最终关闭确认。');
+        this.estimate({kind:s.op==='tune'?'probe':'transfer',state:'等待最终关闭确认'});
+      }
+      return {data:{closing:true}};
+    }
+    if(m.method==='ABORT') {
       return {data:{closed:true},after:()=>this.release(s,'会话结束，服务端恢复静默监听。')};
     }
     throw new Error('不支持的请求。');
   }
+  closeRetryDelay(fast) {return this.rpcTimeout??closeRetryMilliseconds(fast);}
+  closeLingerDelay(fast) {return this.rpcTimeout===null?closeLingerMilliseconds(fast):3*this.rpcTimeout+2*this.retryDelay;}
+  async sendCloseReply(s,reply) {
+    const closing=s.closing;
+    if(this.active!==s||!closing||closing.sending)return;
+    closing.sending=true;closing.fast=Boolean(reply.fast);clearTimeout(closing.timer);
+    try {
+      await this.emit(reply,s.abort.signal); // Step 2: acknowledgement of CLOSE.
+      aborted(s.abort.signal);
+      closing.finSent=true;
+      await this.emit({v:PROTOCOL_VERSION,type:'request',method:'CLOSE_FIN',sid:s.sid,rid:closing.rid,
+        params:{},compact:true,fast:closing.fast},s.abort.signal); // Step 3.
+    } finally {closing.sending=false;this.scheduleCloseFin(s);}
+  }
+  scheduleCloseFin(s) {
+    if(this.active!==s||!s.closing||s.abort.signal.aborted)return;
+    clearTimeout(s.closing.timer);
+    s.closing.timer=setTimeout(()=>this.repeatCloseFin(s),this.closeRetryDelay(s.closing.fast));
+  }
+  async repeatCloseFin(s) {
+    const closing=s.closing;
+    if(this.active!==s||!closing||closing.sending||s.abort.signal.aborted)return;
+    closing.sending=true;closing.fast=false; // Give slow devices longer turn-around on retry.
+    try {
+      this.status('等待客户端最终确认，正在重发关闭通知。');
+      closing.finSent=true;
+      await this.emit({v:PROTOCOL_VERSION,type:'request',method:'CLOSE_FIN',sid:s.sid,rid:closing.rid,
+        params:{},compact:true,fast:closing.fast},s.abort.signal);
+    } catch(error){if(this.active===s)this.status(error.message);}
+    finally{closing.sending=false;this.scheduleCloseFin(s);}
+  }
+  async sendCloseAck(c) {
+    if(c.ackTask)return c.ackTask;
+    const job=(async()=>{
+      const s=c.session;aborted(s.abort.signal);
+      const ack={v:PROTOCOL_VERSION,type:'request',method:'CLOSE_ACK',sid:s.sid,rid:c.rid,params:{},compact:true,fast:c.fast};
+      await this.emit(ack,s.abort.signal);aborted(s.abort.signal); // Step 4.
+      const key=s.sid+':'+c.rid;
+      if(!recentCloseAcks.has(key)&&recentCloseAcks.size>=8)recentCloseAcks.delete(recentCloseAcks.keys().next().value);
+      recentCloseAcks.set(key,ack);
+      if(this.clientClosing!==c)return;
+      this.status('最终关闭确认已发送，短暂监听以处理重发。');
+      this.estimate({kind:s.op==='tune'?'probe':'transfer',seconds:this.closeLingerDelay(c.fast)/1000,note:'关闭保护等待，收到重复通知会补发确认'});
+      clearTimeout(c.timer);c.timer=setTimeout(c.resolve,this.closeLingerDelay(c.fast));
+    })();
+    c.ackTask=job;
+    try{await job;}finally{c.ackTask=null;}
+  }
+  async closeSession(s) {
+    const c={session:s,rid:randomId(),timer:0,ackTask:null,fast:s.op==='tune'&&s.fast!==false};
+    const done=new Promise((resolve,reject)=>{c.resolve=resolve;c.reject=reject;});done.catch(()=>{});
+    this.clientClosing=c;
+    this.estimate({kind:s.op==='tune'?'probe':'transfer',seconds:closingSeconds(c.fast),note:'正在进行四次关闭确认'});
+    try {
+      await this.call('CLOSE',{},s,Infinity);
+      await done;aborted(s.abort.signal);
+    } finally {clearTimeout(c.timer);if(this.clientClosing===c)this.clientClosing=null;}
+  }
   release(s,text) {
     if(this.active!==s)return;
+    clearTimeout(s.closing?.timer);
+    if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
     if(this.pollWait?.session===s)this.pollWait.resolve(null);
     for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
@@ -440,7 +538,7 @@ class SoundNode {
           output=manifest.files;
         }
       }
-      await this.call('CLOSE',{},s,Infinity);
+      await this.closeSession(s);
       this.release(s,op==='put'?'上传成功，服务端已接收，请在服务端保存到本机。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
       return output;
     } catch(error) {await this.cancel(error.message);throw error;}
@@ -468,7 +566,7 @@ class SoundNode {
       const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value));
       const result=await tuner.run(maximum,thorough);
       this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
-      await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
+      await this.closeSession(s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }

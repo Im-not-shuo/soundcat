@@ -260,14 +260,14 @@ test('binary tuning messages preserve all fields through 64-byte waveform frames
   for(const fast of [false,true])for(const method of TUNE_METHODS)for(const type of ['request','response']){
    const spec={low:100,high:22000,fft:4096,cp:3,mode:6,fec:3};
    const params=method==='TUNE_PREPARE'?{spec,count:8,direction:'download',id:0xffffffff}:method==='TUNE_DOWN'?{id:0}:{};
-   const data=method==='TUNE_BEGIN'?{maxFrequency:22000}:method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:7}:{closed:true};
+   const data=method==='TUNE_BEGIN'?{maxFrequency:22000}:method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:7}:method==='CLOSE'?{closing:true}:{closed:true};
    const m={v:9,sid,rid:0xffffffff,method,type,compact:true,fast,...(type==='request'?{params}:{ok:true,data})};
    const bytes=tunePacket(m),decoded=demodulatePacket(modulateFrame(bytes,p),0,p)?.rpc;
    if(bytes.length!==64||!decoded||decoded.sid!==sid||decoded.rid!==m.rid||decoded.v!==9||decoded.fast!==fast||decoded.method!==method||decoded.type!==type)return false;
    if(JSON.stringify(type==='request'?decoded.params:decoded.data)!==JSON.stringify(type==='request'?params:data))return false;
    checked++;
   }
-  return checked===20;
+  return checked===TUNE_METHODS.length*4;
  })()`);assert.equal(result,true);
 });
 test('streaming short receiver distinguishes binary tuning messages from packet feedback and rejects corrupt tuning',()=>{

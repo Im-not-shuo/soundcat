@@ -161,7 +161,7 @@ test('slow final acceptance waits for verified completion without duplicate uplo
  assert.equal(result.received,'slow.bin');assert.equal(files.writes,1);
  assert.ok(a.log.filter(x=>x.kind==='poll').length>2);
 });
-test('final status and close confirmation survive more than three lost responses',async t=>{
+test('final status survives repeated loss and close FIN recovers a lost initial close response',async t=>{
  const {client,server,files,a,b}=await pair(t);const dropped={STATUS:0,CLOSE:0};
  b.options.dropMessage=message=>{
   const request=a.log.find(x=>x.kind==='rpc'&&x.message.rid===message.rid)?.message;
@@ -169,7 +169,7 @@ test('final status and close confirmation survive more than three lost responses
   return false;
  };
  await client.transact('put',options,file('confirm.bin',Uint8Array.of(1)));
- assert.equal(dropped.STATUS,6);assert.equal(dropped.CLOSE,6);
+ assert.equal(dropped.STATUS,6);assert.equal(dropped.CLOSE,1);
  assert.equal(files.writes,1);assert.equal(server.active,null);
 });
 test('missing files and traversal requests cannot escape the files',async t=>{
@@ -322,7 +322,7 @@ test('detailed tuning retains working 16-QAM when higher QAM orders fail longer 
  const result=await tuner.run(22000,true);
  assert.equal(result.download.options.spec.mode,4);assert.equal(result.download.received,8);
 });
-test('quick negotiation halves the previous 19-second audio budget while keeping eight-packet verification',async t=>{
+test('quick negotiation preserves the compact probe budget and adds exactly two four-way close messages',async t=>{
  const {client,a,b,api}=await pair(t);const result=await client.negotiate();
  assert.equal(result.download.options.spec.mode,6);assert.equal(result.tested,1);
  assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
@@ -337,7 +337,9 @@ test('quick negotiation halves the previous 19-second audio budget while keeping
  // Previous path: nine 192-byte frames, eight message turnarounds, two data trains.
  const oldSeconds=9*api.CONTACT_RPC.frame/48000+8*0.95+2*0.8+dataSeconds;
  const seconds=rpcSeconds+dataSeconds+2*api.TUNE_DATA_TIMING.lead;
- assert.ok(seconds<oldSeconds/2);assert.ok(seconds<9.5);
+ const closeExtra=2*(api.CONTACT_SHORT.frame/48000+api.TUNE_TIMING.lead+api.TUNE_TIMING.tail);
+ assert.ok(seconds-closeExtra<oldSeconds/2);assert.ok(seconds<11);
+ assert.equal(logs.filter(x=>x.kind==='rpc'&&['CLOSE_FIN','CLOSE_ACK'].includes(x.message.method)).length,2);
  assert.ok(logs.filter(x=>x.kind==='rpc').every(x=>x.profile.short&&x.message.fast));
 });
 test('quick tuning falls back to a verified robust candidate after fast profiles fail final verification',async()=>{
@@ -515,7 +517,7 @@ test('fast tuning does not shorten file data or bitmap feedback timing',async t=
  assert.ok(a.log.some(x=>x.kind==='data'&&x.timing?.lead===0.25));
  a.log=[];b.log=[];await client.transact('put',result.upload.options,file('standard.bin',new Uint8Array(1000)));
  assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.timing===undefined));
- assert.ok([...a.log,...b.log].filter(x=>x.kind==='rpc').every(x=>!x.profile.short));
+ assert.ok([...a.log,...b.log].filter(x=>x.kind==='rpc'&&!['CLOSE','CLOSE_FIN','CLOSE_ACK'].includes(x.message.method)).every(x=>!x.profile.short));
 });
 
 function blobFile(name,bytes){const blob=new Blob([bytes]);Object.defineProperty(blob,'name',{value:name});return blob;}
@@ -562,4 +564,83 @@ test('waiting for server file preparation retries without duplicate reads and re
  await waiting;await client.cancel();release();await task;
  await new Promise(resolve=>setTimeout(resolve,20));
  assert.equal(reads,1);assert.equal(client.active,null);assert.equal(server.active,null);assert.equal(server.answeringRequests.size,0);
+});
+
+for(const op of ['put','get','list','tune'])test(op+' closes with exactly four ordered messages and releases only after final ACK',async t=>{
+ const {client,server,files,a,b}=await pair(t),order=[];
+ files.files.set('close.bin',Uint8Array.of(1));
+ for(const [transport,role] of [[a,'client'],[b,'server']]){
+  const original=transport.sendMessage.bind(transport);
+  transport.sendMessage=async(m,...args)=>{
+   if(['CLOSE','CLOSE_FIN','CLOSE_ACK'].includes(m.method)){
+    order.push([role,m.method,m.type]);assert.ok(server.active,'server released before step four');
+   }
+   return original(m,...args);
+  };
+ }
+ if(op==='tune')await client.negotiate();else await client.transact(op,options,op==='put'?file('close.bin',Uint8Array.of(1)):op==='get'?'close.bin':null);
+ assert.deepEqual(order,[['client','CLOSE','request'],['server','CLOSE','response'],['server','CLOSE_FIN','request'],['client','CLOSE_ACK','request']]);
+ assert.equal(server.active,null);assert.equal(client.active,null);assert.equal(client.clientClosing,null);
+});
+for(const step of [1,2,3,4])test('four-way close recovers loss of step '+step+' without repeating file acceptance',async t=>{
+ const {client,server,files,a,b}=await pair(t);let lost=0;
+ const transport=step===1||step===4?a:b;
+ transport.options.dropMessage=m=>{
+  const match=step===1?m.method==='CLOSE'&&m.type==='request':step===2?m.method==='CLOSE'&&m.type==='response':step===3?m.method==='CLOSE_FIN':m.method==='CLOSE_ACK';
+  if(!match)return false;
+  if(step>=2)assert.ok(server.active?.closing,'pending close was discarded');
+  return lost++<(step===2?1:5);
+ };
+ await client.transact('put',options,file('close-loss.bin',Uint8Array.of(1)));
+ assert.ok(lost>=1);assert.equal(files.writes,1);assert.equal(server.active,null);assert.equal(client.active,null);
+ if(step>=3)assert.ok(b.log.filter(x=>x.kind==='rpc'&&x.message.method==='CLOSE_FIN').length>=6);
+});
+test('server rejects premature or mismatched final ACK and close waiting remains cancellable',async t=>{
+ const {client,server,a,b}=await pair(t);let notify;const repeating=new Promise(resolve=>{notify=resolve;});let missed=0;
+ const original=b.sendMessage.bind(b);
+ b.sendMessage=async(m,...args)=>{
+  if(m.method==='CLOSE'&&m.type==='response'){
+   await server.message({...m,type:'request',method:'CLOSE_ACK'});assert.ok(server.active,'premature ACK released server');
+  }
+  return original(m,...args);
+ };
+ a.options.dropMessage=m=>{
+  if(m.method!=='CLOSE_ACK')return false;
+  server.message({...m,rid:(m.rid+1)>>>0});server.message({...m,sid:'1111111111111111'});
+  assert.ok(server.active?.closing);if(++missed===4)notify();return true;
+ };
+ const task=assert.rejects(client.transact('put',options,file('close-cancel.bin',Uint8Array.of(1))),/取消/);
+ await repeating;assert.ok(server.active?.closing);assert.ok(client.active);
+ await client.cancel();await task;
+ assert.equal(server.active,null);assert.equal(client.clientClosing,null);
+ const count=b.log.length;await new Promise(resolve=>setTimeout(resolve,40));assert.equal(b.log.length,count,'close retry timer leaked');
+});
+test('a late FIN can be acknowledged by a replacement client node without affecting a new server session',async t=>{
+ const {api,client,server,a,b}=await pair(t);await client.transact('list',options);
+ const fin=b.log.find(x=>x.kind==='rpc'&&x.message.method==='CLOSE_FIN').message;
+ await client.stop();const replacement=new api.SoundNode({role:'client',transport:a,rpcTimeout:10,retryDelay:1});t.after(()=>replacement.stop());
+ await replacement.start();const current=server.newSession('1122334455667788',options);server.active=current;
+ const before=a.log.filter(x=>x.kind==='rpc'&&x.message.method==='CLOSE_ACK').length;
+ await replacement.message(fin);
+ assert.equal(a.log.filter(x=>x.kind==='rpc'&&x.message.method==='CLOSE_ACK').length,before+1);
+ assert.equal(server.active,current);
+});
+test('a lost tuning close ACK switches retries and final acknowledgements to guarded timing',async t=>{
+ const {client,server,a,b}=await pair(t);let lost=false;
+ a.options.dropMessage=m=>m.method==='CLOSE_ACK'&&!lost&&(lost=true);
+ await client.negotiate();
+ const fins=b.log.filter(x=>x.kind==='rpc'&&x.message.method==='CLOSE_FIN');
+ const acks=a.log.filter(x=>x.kind==='rpc'&&x.message.method==='CLOSE_ACK');
+ assert.equal(fins.length,2);assert.equal(acks.length,2);
+ assert.equal(fins[0].message.fast,true);assert.equal(fins[1].message.fast,false);
+ assert.equal(acks[1].message.fast,false);assert.equal(server.active,null);
+});
+test('verified download CLOSE stops a pending final query when COMPLETE was lost',async t=>{
+ const {client,server,files,a,b}=await pair(t);let lost=0;
+ files.files.set('final.bin',Uint8Array.of(4,5,6));
+ a.options.dropControl=f=>{if(f.kind==='complete'){lost++;return true;}return false;};
+ const result=await client.transact('get',options,'final.bin');
+ assert.deepEqual(Uint8Array.from(result.content),Uint8Array.of(4,5,6));assert.ok(lost>0);
+ assert.equal(server.active,null);assert.equal(server.pollWait,null);
+ const count=b.log.length;await new Promise(resolve=>setTimeout(resolve,40));assert.equal(b.log.length,count);
 });

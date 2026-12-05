@@ -52,3 +52,10 @@ test('quick fallback and detailed searches publish finite dynamically revised to
   assert.match(events[0].note,thorough?/剩余候选/:/候选通过/);
  }
 });
+test('closing ETA includes four control messages and a quiet listening interval',()=>{
+ const api=setup(),frame=api.CONTACT_SHORT.frame/48000;
+ for(const fast of [true,false]){
+  const message=frame+(fast?0.35:0.95),linger=Math.ceil((2*message+1)*1000)/1000;
+  assert.equal(api.closingSeconds(fast),4*message+linger);
+ }
+});

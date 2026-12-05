@@ -5,12 +5,13 @@ function rpcSeconds(message) {
   return Math.ceil(bytes/(RPC_PACKET-HEADER-4))*CONTACT_RPC.frame/RATE+0.95;
 }
 function probeSeconds(spec,count,direction='both',fast=true) {
-  return 2*closingSeconds(fast)+(direction==='both'?2:1)*
+  return 4*closeMessageSeconds(fast)+(direction==='both'?2:1)*
     ((fast?TUNE_DATA_TIMING.lead:0.8)+count*customProfile(spec).frame/RATE);
 }
-function closingSeconds(fast=true) {
-  return 2*(CONTACT_SHORT.frame/RATE+(fast?TUNE_TIMING.lead+TUNE_TIMING.tail:0.95));
-}
+function closeMessageSeconds(fast=true) {return CONTACT_SHORT.frame/RATE+(fast?TUNE_TIMING.lead+TUNE_TIMING.tail:0.95);}
+function closeRetryMilliseconds(fast=true) {return Math.ceil((closeMessageSeconds(fast)+0.5)*1000);}
+function closeLingerMilliseconds(fast=true) {return Math.ceil((2*closeMessageSeconds(fast)+1)*1000);}
+function closingSeconds(fast=true) {return 4*closeMessageSeconds(fast)+closeLingerMilliseconds(fast)/1000;}
 class TransferEstimate {
   constructor(total,spec,window=4,{simplex=false,now=()=>performance.now()}={}) {
     Object.assign(this,{total,spec,window,simplex,now});this.started=now();this.pausedAt=null;this.paused=0;
