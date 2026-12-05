@@ -14,7 +14,7 @@ const PUNCTURE = [
 const PAYLOAD = 512;
 const HEADER = 16;
 const PACKET = HEADER + PAYLOAD + 4;
-const MAX_FILE = 8 * 1024 * 1024;
+const MAX_FILE = 0xffffffff; // Unsigned 32-bit file length on the wire.
 const MAX_NAME = 512;
 const FILE_HEADER = 10;
 const MAX_PACKETS = Math.ceil((MAX_FILE + MAX_NAME + FILE_HEADER) / PAYLOAD);
@@ -37,7 +37,7 @@ const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
 const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
-const CUSTOM_MAGIC = 0x33544353; // SCT3
+const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
 const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
 const REPORT_FRAME = 2;
@@ -197,8 +197,8 @@ const crcTable = Uint32Array.from({length: 256}, (_, i) => {
   for (let bit = 0; bit < 8; bit++) i = (i >>> 1) ^ ((i & 1) ? 0xedb88320 : 0);
   return i;
 });
-function crc32(bytes) {
-  let crc = 0xffffffff;
+function crc32(bytes, previous = 0) {
+  let crc = previous ^ 0xffffffff;
   for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 255];
   return (crc ^ 0xffffffff) >>> 0;
 }
@@ -390,6 +390,8 @@ function dataMagic(profile) {
 }
 
 function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
+  const maximum=magic===CUSTOM_MAGIC?MAX_PACKETS:65535;
+  if(!Number.isInteger(index)||index<0||index>maximum||!Number.isInteger(count)||count<1||count>maximum)throw new Error('分包编号超出协议范围。');
   const packet = new Uint8Array(packetBytes);
   const fields = view(packet);
   fields.setUint32(0, magic, true);
@@ -397,31 +399,39 @@ function buildPacket(magic, id, index, count, block, packetBytes = PACKET) {
   fields.setUint16(8, index, true);
   fields.setUint16(10, count, true);
   fields.setUint16(12, block.length, true);
+  if(magic===CUSTOM_MAGIC){packet[14]=Math.floor(index/65536);packet[15]=Math.floor(count/65536);}
   packet.set(block, HEADER);
   fields.setUint32(packetBytes - 4, crc32(packet.subarray(0, packetBytes - 4)), true);
   return packet;
 }
 
-// Half-duplex control frame: u8 kind, u8 version, u16 seq, u16 start, u16 size,
-// u16 count, u16 received, then one bit per packet in the window.
+// Short v3 controls use u24 start/count, keeping the 256-packet bitmap.
+// The nine-bit received count uses header bytes 14/15; full v1 stays intact.
 function controlPacket(frame) {
   const packetBytes = frame.short ? SHORT_PACKET : PACKET;
   const body = new Uint8Array(packetBytes - HEADER - 4);
-  if (!frame.size || frame.size > (body.length - CONTROL_HEAD) * 8) {
+  if (!Number.isInteger(frame.size)||frame.size<1||frame.size > (body.length - CONTROL_HEAD) * 8||
+    !Number.isInteger(frame.start)||frame.start<0||!Number.isInteger(frame.count)||frame.count<1||
+    frame.count>(frame.short?MAX_PACKETS:65535)||frame.start+frame.size>frame.count||
+    !Number.isInteger(frame.received??0)||(frame.received??0)<0||(frame.received??0)>frame.size) {
     throw new Error('控制帧窗口超出范围。');
   }
   const fields = view(body);
   fields.setUint8(0, frame.kind === 'poll' ? POLL_FRAME :
     frame.kind === 'complete' ? COMPLETE_FRAME : REPORT_FRAME);
-  fields.setUint8(1, frame.short ? 2 : CONTROL_VERSION);
+  fields.setUint8(1, frame.short ? 3 : CONTROL_VERSION);
   fields.setUint16(2, frame.seq, true);
-  fields.setUint16(4, frame.start, true);
-  fields.setUint16(6, frame.size, true);
-  fields.setUint16(8, frame.count, true);
-  fields.setUint16(10, frame.received || 0, true);
+  if(frame.short) {
+    fields.setUint16(4,frame.start,true);body[6]=Math.floor(frame.start/65536);
+    fields.setUint16(7,frame.size,true);fields.setUint16(9,frame.count,true);body[11]=Math.floor(frame.count/65536);
+  } else {
+    fields.setUint16(4, frame.start, true);fields.setUint16(6, frame.size, true);
+    fields.setUint16(8, frame.count, true);fields.setUint16(10, frame.received || 0, true);
+  }
   body.set(frame.bitmap, CONTROL_HEAD);
   const packet = buildPacket(CONTROL_MAGIC, frame.id, frame.seq, frame.size, body, packetBytes);
   packet[14] = CONTROL_CAP_SHORT;
+  if(frame.short){packet[14]|=((frame.received||0)>>8)<<1;packet[15]=(frame.received||0)&255;}
   view(packet).setUint32(packetBytes - 4, crc32(packet.subarray(0, packetBytes - 4)), true);
   return packet;
 }
@@ -432,15 +442,16 @@ function parseControl(packet) {
   const fields = view(body);
   const kind = fields.getUint8(0);
   const seq = fields.getUint16(2, true);
-  const start = fields.getUint16(4, true);
-  const size = fields.getUint16(6, true);
-  const count = fields.getUint16(8, true);
+  const extended=short&&fields.getUint8(1)===3;
+  const start = fields.getUint16(4, true)+(extended?body[6]*65536:0);
+  const size = fields.getUint16(extended?7:6, true);
+  const count = fields.getUint16(extended?9:8, true)+(extended?body[11]*65536:0);
   if (![POLL_FRAME, REPORT_FRAME, COMPLETE_FRAME].includes(kind)) return null;
-  if (fields.getUint8(1) !== (short ? 2 : CONTROL_VERSION) || !size ||
+  if (!(extended||fields.getUint8(1)===(short?2:CONTROL_VERSION)) || !size ||
       size > (body.length - CONTROL_HEAD) * 8 || !count || count > MAX_PACKETS ||
       start + size > count || view(packet).getUint16(8, true) !== seq ||
       view(packet).getUint16(10, true) !== size) return null;
-  const received = fields.getUint16(10, true);
+  const received = extended?packet[15]+((packet[14]>>1)&1)*256:fields.getUint16(10, true);
   if (received > size) return null;
   const bitmap = body.slice(CONTROL_HEAD, CONTROL_HEAD + Math.ceil(size / 8));
   if (kind === COMPLETE_FRAME && bitmap.some(byte => byte !== 0)) return null;
@@ -771,8 +782,8 @@ function demodulatePacket(samples, start, profile = readConfig(samples, start)) 
     return frame ? Object.assign(frame, {id, profile: known}) : null;
   }
   if (profile.packetBytes !== PACKET || magic !== dataMagic(known)) return null;
-  const index = fields.getUint16(8, true);
-  const count = fields.getUint16(10, true);
+  const index = fields.getUint16(8, true)+(magic===CUSTOM_MAGIC?packet[14]*65536:0);
+  const count = fields.getUint16(10, true)+(magic===CUSTOM_MAGIC?packet[15]*65536:0);
   const length = fields.getUint16(12, true);
   if (!count || count > MAX_PACKETS || index >= count || !length || length > PAYLOAD ||
       (index < count - 1 && length !== PAYLOAD)) return null;
@@ -883,20 +894,29 @@ class FileAssembler {
     };
     if (result.received !== result.total) return result;
     const last = transfer.blocks.get(transfer.count - 1);
-    const record = new Uint8Array((transfer.count - 1) * PAYLOAD + last.length);
-    for (const [index, block] of transfer.blocks) record.set(block, index * PAYLOAD);
-    if (record.length < FILE_HEADER) throw new Error('文件头不完整。');
-    const fields = view(record);
+    const recordLength=(transfer.count-1)*PAYLOAD+last.length;
+    if (recordLength < FILE_HEADER) throw new Error('文件头不完整。');
+    const prefix=new Uint8Array(Math.min(FILE_HEADER+MAX_NAME,recordLength));
+    for(let i=0;i*PAYLOAD<prefix.length;i++)prefix.set(transfer.blocks.get(i).subarray(0,prefix.length-i*PAYLOAD),i*PAYLOAD);
+    const fields = view(prefix);
     const nameLength = fields.getUint16(0, true);
     const size = fields.getUint32(2, true);
     const start = FILE_HEADER + nameLength;
-    const content = record.subarray(start);
-    if (nameLength > MAX_NAME || size > MAX_FILE || start + size !== record.length ||
-        fields.getUint32(6, true) !== crc32(content)) throw new Error('文件校验失败。');
+    if (nameLength > MAX_NAME || size > MAX_FILE || start + size !== recordLength)throw new Error('文件校验失败。');
+    const parts=[];let checksum=0;
+    for(let i=0;i<transfer.count;i++) {
+      const part=transfer.blocks.get(i).subarray(Math.max(0,start-i*PAYLOAD));
+      if(part.length){checksum=crc32(part,checksum);parts.push(part);}
+    }
+    if(fields.getUint32(6,true)!==checksum)throw new Error('文件校验失败。');
+    // Large receipts avoid allocating another contiguous full-file record.
+    let content;
+    if(size>8*1024*1024&&typeof Blob!=='undefined')content=new Blob(parts);
+    else {content=new Uint8Array(size);let at=0;for(const part of parts){content.set(part,at);at+=part.length;}}
     this.transfers.delete(packet.id);
     if (this.completed.size === 4) this.completed.delete(this.completed.keys().next().value);
     this.completed.set(packet.id, packet.count);
-    const name = new TextDecoder().decode(record.subarray(FILE_HEADER, start));
+    const name = new TextDecoder().decode(prefix.subarray(FILE_HEADER, start));
     return {...result, name: name.replace(/[\\/\u0000-\u001f\u007f]/g, '_') || 'received.bin', content};
   }
 

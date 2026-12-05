@@ -16,7 +16,7 @@
 <output id="warning" role="alert"></output>
 <section id="server-panel" hidden>
 <h2>服务端共享文件</h2><p>选择本机允许客户端下载的文件。客户端获取的列表仅包含这里选中的文件。</p>
-<div class="row"><label class="file-label">选择可发送文件（可多选，每个最多 8 MiB）<input id="share-files" type="file" multiple></label><button id="clear-shared" disabled>清空共享列表</button></div>
+<div class="row"><label class="file-label">选择可发送文件（可多选）<input id="share-files" type="file" multiple></label><button id="clear-shared" disabled>清空共享列表</button></div>
 <div class="table-wrap"><table><thead><tr><th>共享文件</th><th>大小</th><th>操作</th></tr></thead><tbody id="shared-files"><tr><td colspan="3">尚未选择文件</td></tr></tbody></table></div>
 <p class="hint">不会复制到浏览器缓存或任何目录。关闭或刷新页面后需要重新选择文件；移除共享文件不会删除本机原文件。</p>
 <div class="row"><button id="start-server">开始静默监听</button><button id="stop-server" disabled>停止服务</button></div>
@@ -32,13 +32,13 @@
 
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
-<div class="upload"><label for="upload-file">从本设备选择要上传的文件（最多 8 MiB）</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
+<div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
 
 </section>
 <section id="simplex-panel" hidden><h2>单工传输</h2>
 <p>接收端先开启麦克风，两端在下方设置相同的频率和调制参数，再由发送端播放。单工不进行协商、查询或自动补发。</p>
 <label>单工角色<select id="simplex-role"><option value="send">发送</option><option value="receive">接收</option></select></label>
-<div id="simplex-send-panel"><label>选择本机文件（最多 8 MiB）<input id="simplex-file" type="file"></label>
+<div id="simplex-send-panel"><label>选择本机文件<input id="simplex-file" type="file"></label>
 <label>可选：补发块编号或接收端反馈码<input id="simplex-chunks" type="text" placeholder="留空发送全部；例如 2,5-7"></label>
 <button id="simplex-send" disabled>播放文件</button><p class="hint">发送端只需扬声器，不申请麦克风权限。播放结束不代表对端已收齐。</p></div>
 <div id="simplex-receive-panel" hidden><button id="simplex-listen">开始单工接收</button>
@@ -64,5 +64,5 @@
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
 <button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
-<footer>麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
+<footer>已解除 8 MiB 限制；文件需小于 4 GiB，实际可传大小取决于浏览器内存。接收完成后请及时保存并移除不再需要的文件。麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
 </main></body></html>

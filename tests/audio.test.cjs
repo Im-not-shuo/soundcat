@@ -14,7 +14,7 @@ test('playback-only audio queues frames without asking for microphone access and
 
 test('audio uses shorter guards only for fast tuning messages and explicitly marked probe trains',async()=>{
  const context=vm.createContext({TextEncoder,TextDecoder});
- for(const name of ['modem.js','protocol.js','audio.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',name),'utf8'),context);
+ for(const name of ['modem.js','files.js','protocol.js','audio.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',name),'utf8'),context);
  const api=vm.runInContext('({AudioTransport,CONTACT_SHORT,CONTACT_RPC,CONTACT_PROFILE,TUNE_DATA_TIMING})',context);
  const audio=new api.AudioTransport(),calls=[];audio.enqueue=async action=>action(()=>{});
  audio.play=async(_wave,_check,lead,tail)=>calls.push([lead,tail]);

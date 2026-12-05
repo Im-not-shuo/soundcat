@@ -4,7 +4,7 @@ const fs=require('node:fs');const path=require('node:path');const vm=require('no
 function environment(){
  const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,console,setTimeout,clearTimeout,Blob});
  for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
- const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,TUNE_TIMING,TUNE_DATA_TIMING,tunePacket,parseTunePacket,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
+ const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,TUNE_TIMING,TUNE_DATA_TIMING,tunePacket,parseTunePacket,createProbe,acceptProbe,AutoNegotiator,readRecordBlock,prepareFile,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
  return {api,context};
 }
 class TestFiles{
@@ -40,7 +40,7 @@ class Transport{
  async sendData(record,info,indexes,profile,signal,onPlayed,timing){
   for(const index of indexes){if(signal?.aborted)throw new Error('aborted');this.log.push({kind:'data',index,profile,timing});
    if(!this.options.dropData?.(index,profile)){
-    const block=record.subarray(index*512,(index+1)*512);
+    const block=await this.api.readRecordBlock(record,index);
     this.deliver(this.options.wave?this.api.demodulatePacket(this.api.modulatePacket(block,info.id,index,info.count,profile),0,profile):{id:info.id,index,count:info.count,block,profile});
    }onPlayed();await Promise.resolve();}
  }
@@ -516,4 +516,50 @@ test('fast tuning does not shorten file data or bitmap feedback timing',async t=
  a.log=[];b.log=[];await client.transact('put',result.upload.options,file('standard.bin',new Uint8Array(1000)));
  assert.ok(a.log.filter(x=>x.kind==='data').every(x=>x.timing===undefined));
  assert.ok([...a.log,...b.log].filter(x=>x.kind==='rpc').every(x=>!x.profile.short));
+});
+
+function blobFile(name,bytes){const blob=new Blob([bytes]);Object.defineProperty(blob,'name',{value:name});return blob;}
+test('native file preparation reads bounded slices and remains cancellable',async()=>{
+ const {api}=environment(),bytes=new Uint8Array(9*1024*1024+137),source=blobFile('streamed.bin',bytes);
+ source.arrayBuffer=()=>{throw new Error('whole-file reads are forbidden');};
+ const slice=source.slice.bind(source),reads=[];source.slice=(start,end)=>{reads.push(end-start);return slice(start,end);};
+ const record=await api.prepareFile(source,source.name,new AbortController().signal);
+ assert.ok(reads.length>=9);assert.ok(reads.every(n=>n<=1024*1024));
+ assert.equal(record.length,10+new TextEncoder().encode(source.name).length+bytes.length);
+ assert.equal((await record.readBlock(0)).length,512);
+ const abort=new AbortController();source.slice=(start,end)=>{abort.abort();return slice(start,end);};
+ await assert.rejects(api.prepareFile(source,source.name,abort.signal),/取消/);
+});
+test('upload and download above 32 MiB repair high packet indexes and retain large receipts as blobs',async t=>{
+ let lost=false;const {client,files,a,b}=await pair(t,{dropData:i=>i===65536&&!lost&&(lost=true)});
+ const bytes=Uint8Array.from({length:33*1024*1024+7},(_,i)=>i%251),source=blobFile('large.bin',bytes);
+ let saved;
+ files.receive=async(name,content)=>{assert.ok(content instanceof Blob);saved=content;return {received:name,size:content.size};};
+ source.arrayBuffer=()=>{throw new Error('whole-file reads are forbidden');};
+ await client.transact('put',{...options,window:16},source);
+ assert.equal(saved.size,bytes.length);assert.deepEqual(new Uint8Array(await saved.arrayBuffer()),bytes);
+ assert.equal(a.log.filter(x=>x.kind==='data'&&x.index===65536).length,2);
+ assert.ok(a.log.some(x=>x.kind==='poll'&&x.frame.start===65536&&x.frame.count>65535));
+ files.read=async()=>source;const downloaded=await client.transact('get',{...options,window:16},'large.bin');
+ assert.ok(downloaded.content instanceof Blob);assert.deepEqual(new Uint8Array(await downloaded.content.arrayBuffer()),bytes);
+ assert.ok(b.log.some(x=>x.kind==='data'&&x.index>65535));
+});
+test('simplex can send a native file above 8 MiB and repair it using its stable feedback code',async t=>{
+ const {sender,receiver,a,received,feedback}=await simplexPair(t,{dropData:i=>i===17000});
+ const source=blobFile('large-single.bin',new Uint8Array(9*1024*1024+3));source.arrayBuffer=()=>{throw new Error('whole-file reads are forbidden');};
+ await sender.send(source,options.spec);assert.equal(received.length,0);const code=feedback();assert.match(code,/^SC1-/);
+ a.options.dropData=()=>false;await sender.send(source,options.spec,code);
+ assert.equal(received.length,1);assert.ok(received[0].content instanceof Blob);assert.equal(received[0].content.size,source.size);
+ await receiver.stop();
+});
+
+test('waiting for server file preparation retries without duplicate reads and remains cancellable',async t=>{
+ const {client,server,files}=await pair(t);let release,notice,reads=0;
+ const gate=new Promise(resolve=>{release=resolve;}),waiting=new Promise(resolve=>{notice=resolve;});
+ files.read=async()=>{reads++;await gate;return file('slow.bin',Uint8Array.of(1));};
+ client.onStatus=text=>{if(text.includes('持续重试'))notice();};
+ const task=assert.rejects(client.transact('get',options,'slow.bin'),/取消/);
+ await waiting;await client.cancel();release();await task;
+ await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(reads,1);assert.equal(client.active,null);assert.equal(server.active,null);assert.equal(server.answeringRequests.size,0);
 });

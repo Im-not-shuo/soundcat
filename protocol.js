@@ -4,7 +4,7 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 9;
+const PROTOCOL_VERSION = 10;
 function waitMs(ms, signal) {
   aborted(signal);
   return new Promise((resolve,reject) => {
@@ -41,14 +41,14 @@ class ReliableTransfer {
     this.node=node; this.session=session; this.status=new Uint8Array(session.info.count);
     this.retries=new Uint8Array(session.info.count); this.seq=randomId() & 65535;
     this.window=session.options.window; this.clean=0; this.resent=0;
-    this.complete=false; this.sent=0;
+    this.complete=false; this.sent=0;this.known=0;this.missing=0;
   }
   report() {
-    const known = Array.from(this.status).filter(s=>s===1).length;
+    const known = this.known;
     this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent});
     this.node.estimate(known===this.status.length?{kind:'transfer',state:'数据已确认，等待会话结束'}:
       this.session.estimate.sample(this.sent,{confirmed:known,
-      pending:Array.from(this.status).filter(s=>s===2).length,frame:this.frame,window:this.window}));
+      pending:this.missing,frame:this.frame,window:this.window}));
   }
   async send(indexes, retry=false) {
     const s=this.session; aborted(s.abort.signal);
@@ -70,11 +70,13 @@ class ReliableTransfer {
       seq:this.seq=(this.seq+1)&65535,start:span.start,size:span.size,bitmap};
     const response=await this.node.poll(frame,this.session);
     if (response.kind==='complete') {
-      this.complete=true; this.status.fill(1); this.report(); return [];
+      this.complete=true; this.status.fill(1);this.known=this.status.length;this.missing=0; this.report(); return [];
     }
     const missing=[];
     for (const index of indexes) {
       const absent=getBit(response.bitmap,index-span.start);
+      if(this.status[index]===1)this.known--;if(this.status[index]===2)this.missing--;
+      if(absent)this.missing++;else this.known++;
       this.status[index]=absent ? 2 : 1; if (absent) missing.push(index);
     }
     this.report(); return missing;
@@ -107,7 +109,7 @@ class ReliableTransfer {
       }
       offset+=size;
     }
-    return {complete:this.complete, unresolved:Array.from(this.status).filter(s=>s!==1).length};
+    return {complete:this.complete, unresolved:this.status.length-this.known};
   }
 }
 class SoundNode {
@@ -115,6 +117,7 @@ class SoundNode {
     Object.assign(this,{role,transport,files,onStatus,onProgress,onEstimate,onReceived,rpcTimeout,retryDelay});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
+    this.answeringRequests=new Set();
   }
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
@@ -215,7 +218,7 @@ class SoundNode {
       this.estimate(s.estimate.sample(result.received));
       if(result.content) {
         this.estimate({kind:'transfer',state:'数据已收齐，正在校验并等待完成确认'});
-        if(result.name!==s.info.name || result.content.length!==s.info.size) throw new Error('文件与协商的信息不一致。');
+        if(result.name!==s.info.name || (result.content.size??result.content.length)!==s.info.size) throw new Error('文件与协商的信息不一致。');
         s.status='saving';
         s.save=this.finishReceive(s,result).catch(error=>this.fail(s,error));
       }
@@ -270,6 +273,9 @@ class SoundNode {
     const key=m.sid+':'+m.rid;
     if(m.type==='response') { const p=this.pending.get(key); if(p)p.resolve(m); return; }
     if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
+    if(this.answeringRequests.has(key))return;
+    this.answeringRequests.add(key);
+    try {
     // One cached computation per request ID prevents repeated uploads/starts on retry.
     if(!this.responses.has(key)) {
       if(this.responses.size>=64)this.responses.delete(this.responses.keys().next().value);
@@ -280,6 +286,7 @@ class SoundNode {
       ...(m.compact?{method:m.method,compact:true,fast:m.fast}:{}),
       ...(result.error?{error:result.error}:{data:result.data})});
     if(result.after)result.after();
+    } finally {this.answeringRequests.delete(key);}
   }
   async handleRequest(m) {
     let s=this.active;
@@ -312,10 +319,10 @@ class SoundNode {
               name='files.json'; content=new TextEncoder().encode(JSON.stringify({v:1,files:await this.files.list()}));
             } else {
               const path=fileReference(p.path), file=await this.files.read(path);
-              if(file.size>MAX_FILE)throw new Error('该文件超过 8 MiB，无法传输。');
-              name=file.name || path.split('/').pop(); content=new Uint8Array(await file.arrayBuffer());
+              name=file.name || path.split('/').pop();s.record=await prepareFile(file,name,s.abort.signal,()=>this.touch(s));
+              content={length:file.size};
             }
-            s.record=makeFileRecord(name,content);
+            if(!s.record)s.record=makeFileRecord(name,content);
             s.info=validateFileInfo({id:randomId(),name,size:content.length,count:Math.ceil(s.record.length/PAYLOAD)});
             s.direction='send';
           }
@@ -392,12 +399,12 @@ class SoundNode {
       await this.start(); let file;
       this.transport.assertSpec?.(s.options.spec);
       if(op==='put') {
-        if(!fileOrPath || fileOrPath.size>MAX_FILE)throw new Error('请选择 8 MiB 以内的文件。');
-        s.record=makeFileRecord(fileOrPath.name,new Uint8Array(await fileOrPath.arrayBuffer()));
+        this.status('正在分段读取文件并计算校验…');
+        s.record=await prepareFile(fileOrPath,fileOrPath?.name,s.abort.signal);
         file={name:fileOrPath.name,size:fileOrPath.size,count:Math.ceil(s.record.length/PAYLOAD)};
       }
       this.status('正在用固定联络信道请求服务端…');
-      const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:fileReference(fileOrPath)}:{})},s);
+      const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:fileReference(fileOrPath)}:{})},s,op==='get'?Infinity:3);
       s.info=validateFileInfo(offer.info);
       if(JSON.stringify(validateTransferOptions(offer.options))!==JSON.stringify(s.options))throw new Error('服务端返回了不同的传输参数。');
       if(op==='put' && (s.info.name!==file.name || s.info.size!==file.size || s.info.count!==file.count))throw new Error('服务端返回的文件描述不匹配。');
@@ -423,7 +430,8 @@ class SoundNode {
         }
         output=s.result;
         if(op==='list') {
-          const manifest=JSON.parse(new TextDecoder().decode(output.content));
+          const content=output.content instanceof Blob?await output.content.arrayBuffer():output.content;
+          const manifest=JSON.parse(new TextDecoder().decode(content));
           if(manifest.v!==1 || !Array.isArray(manifest.files) || manifest.files.length>10000)throw new Error('文件列表格式错误。');
           for(const entry of manifest.files){
             if(!Number.isSafeInteger(entry.size)||entry.size<0)throw new Error('文件列表大小无效。');

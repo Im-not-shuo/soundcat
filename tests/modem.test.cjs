@@ -287,3 +287,29 @@ test('streaming short receiver distinguishes binary tuning messages from packet 
   return JSON.stringify(found)===JSON.stringify(['TUNE_BEGIN','poll']);
  })()`),true);
 });
+
+test('extended data and 256-packet feedback preserve indexes across 16-bit and 4-GiB boundaries',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:1024,cp:3,mode:6,fec:0}),short=customProfile(p.spec,true);
+  for(const index of [65535,65536,8388608,MAX_PACKETS-1]){
+   const block=new Uint8Array(512).fill(42),decoded=demodulatePacket(modulatePacket(block,7,index,MAX_PACKETS,p),0,p);
+   if(decoded?.index!==index||decoded.count!==MAX_PACKETS||!decoded.block.every(x=>x===42))return false;
+  }
+  for(const start of [65530,65536,MAX_PACKETS-256])for(const received of [0,255,256]){
+   const bitmap=new Uint8Array(32);setBit(bitmap,255);
+   const packet=controlPacket({kind:'report',short:true,id:7,seq:65535,start,size:256,count:MAX_PACKETS,received,bitmap});
+   const decoded=demodulatePacket(modulateFrame(packet,short),0,short);
+   if(decoded?.start!==start||decoded.count!==MAX_PACKETS||decoded.received!==received||!getBit(decoded.bitmap,255))return false;
+  }
+  return true;
+ })()`),true);
+ assert.throws(()=>a.run('buildPacket(CUSTOM_MAGIC,1,0,MAX_PACKETS+1,Uint8Array.of(1))'),/范围/);
+ assert.throws(()=>a.run('buildPacket(MAGIC,1,0,65536,Uint8Array.of(1))'),/范围/);
+});
+test('incremental file CRC matches whole-file CRC across empty and irregular chunks',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const bytes=Uint8Array.from({length:10001},(_,i)=>i%251);let sum=0;
+  for(let i=0;i<bytes.length;i+=137){sum=crc32(bytes.subarray(i,i+137),sum);sum=crc32(new Uint8Array(),sum);}
+  return sum===crc32(bytes);
+ })()`),true);
+});

@@ -43,14 +43,15 @@ class SimplexNode {
   }
   async send(file,spec,chunks='') {
     if(this.active)throw new Error('请先停止当前单工任务。');
-    if(!file||file.size>MAX_FILE)throw new Error('请选择 8 MiB 以内的文件。');
+    if(!file||file.size>MAX_FILE)throw new Error('请选择小于 4 GiB 的有效文件。');
     const profile=customProfile(spec),session={abort:new AbortController()};this.active=session;
     try {
       // Unlock playback from the click, without requesting microphone access.
       await this.transport.startPlayback();aborted(session.abort.signal);this.transport.assertSpec?.(spec);
-      this.running=true;this.onStatus('单工播放中，不查询缺包，也不等待接收端应答。');
-      const record=makeFileRecord(file.name,new Uint8Array(await file.arrayBuffer()));aborted(session.abort.signal);
-      const info={id:transferId(record),count:Math.ceil(record.length/PAYLOAD)};
+      this.running=true;this.onStatus('正在分段读取文件并计算校验…');
+      const record=await prepareFile(file,file.name,session.abort.signal);aborted(session.abort.signal);
+      this.onStatus('单工播放中，不查询缺包，也不等待接收端应答。');
+      const info={id:record.id??transferId(record),count:Math.ceil(record.length/PAYLOAD)};
       const indexes=packetIndexes(requestedChunks(chunks.trim(),info),info.count);let sent=0;
       const estimate=new TransferEstimate(indexes.length,spec,4,{simplex:true});this.onEstimate(estimate.sample(0));
       await this.transport.sendData(record,info,indexes,profile,session.abort.signal,()=>{

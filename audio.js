@@ -102,7 +102,7 @@ class AudioTransport {
   sendData(record,info,indexes,profile,signal,onPlayed,timing={lead:0.8,tail:0}) {
     return this.enqueue(async check=>{
       for(let i=0;i<indexes.length;i++) {
-        check();const index=indexes[i],block=record.subarray(index*PAYLOAD,(index+1)*PAYLOAD);
+        check();const index=indexes[i],block=await readRecordBlock(record,index);check();
         await this.play(modulatePacket(block,info.id,index,info.count,profile),check,i?0:timing.lead,i===indexes.length-1?timing.tail:0);
         onPlayed();
       }
