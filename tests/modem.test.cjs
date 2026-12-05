@@ -1,0 +1,179 @@
+'use strict';
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
+const path = require('node:path');
+function app(){
+ const context=vm.createContext({TextEncoder,TextDecoder,console});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','modem.js'),'utf8'),context);
+ return {context,run:code=>vm.runInContext(code,context)};
+}
+
+test('full and short controls round-trip through waveform, config, FEC and CRC', () => {
+  const a = app();
+  for (const short of [false, true]) for (const kind of ['poll', 'report', 'complete']) {
+    const result = a.run(`(() => {
+      const bitmap = new Uint8Array(8);
+      if ('${kind}' !== 'complete') { setBit(bitmap, 2); setBit(bitmap, 63); }
+      const frame = {kind: '${kind}', short: ${short}, id: 99, seq: 65535, start: 32, size: 64, count: 128, bitmap};
+      const samples = modulateControl(frame);
+      const decoded = demodulatePacket(samples, 0);
+      return {kind: decoded?.kind, short: decoded?.short, seq: decoded?.seq, id: decoded?.id,
+        indexes: decoded && bitmapItems(decoded.bitmap), samples: samples.length};
+    })()`);
+    assert.equal(result.kind, kind);
+    assert.equal(result.short, short);
+    assert.equal(result.seq, 65535);
+    assert.equal(result.id, 99);
+    assert.deepEqual(Array.from(result.indexes), kind === 'complete' ? [] : [2, 63]);
+  }
+  assert.ok(a.run('SHORT_CONTROL_PROFILE.frame < CONTROL_PROFILE.frame / 2'));
+});
+
+test('short bitmap supports 256 packets, full format retains 4000-packet compatibility', () => {
+  const a = app();
+  for (const [short, size] of [[true, 256], [false, 4000]]) {
+    const result = a.run(`(() => {
+      const bitmap = new Uint8Array(${size} / 8); setBit(bitmap, ${size - 1});
+      return demodulatePacket(modulateControl({kind: 'report', short: ${short}, id: 7, seq: 8,
+        start: 0, size: ${size}, count: ${size}, bitmap}), 0);
+    })()`);
+    assert.equal(result.size, size);
+    assert.equal(a.run(`getBit(Uint8Array.from(${JSON.stringify(Array.from(result.bitmap))}), ${size - 1})`), 1);
+  }
+  assert.throws(() => a.run("controlPacket({kind:'poll', short:true, size:257, bitmap:new Uint8Array(33)})"));
+});
+
+test('all modulation modes and FEC rates still decode data', () => {
+  const a = app();
+  for (let mode = 0; mode < 4; mode++) for (let fec = 0; fec < 4; fec++) {
+    assert.equal(a.run(`(() => {
+      const bytes = Uint8Array.from({length: PAYLOAD}, (_, i) => (i * 17) & 255);
+      const profile = getProfile(1, 1, 3, ${mode}, ${fec});
+      const packet = demodulatePacket(modulatePacket(bytes, 123, 0, 1, profile), 0);
+      return packet?.block.every((b, i) => b === bytes[i]);
+    })()`), true, `mode=${mode}, fec=${fec}`);
+  }
+});
+
+test('streaming decoder switches between short controls and legacy data', () => {
+  const a = app();
+  const kinds = a.run(`(() => {
+    const waves = [modulateControl({kind:'poll', short:true, id:1, seq:1, start:0, size:1, count:1, bitmap:Uint8Array.of(128)}),
+      modulatePacket(Uint8Array.of(42), 1, 0, 1),
+      modulateControl({kind:'complete', short:true, id:1, seq:2, start:0, size:1, count:1, bitmap:Uint8Array.of(0)})];
+    const samples = new Float32Array(waves.reduce((sum,w) => sum + w.length, 0) + 4096);
+    let offset = 2048;
+    for (const wave of waves) { samples.set(wave, offset); offset += wave.length; }
+    const kinds = [];
+    const receiver = new Receiver(p => { kinds.push(p.kind || 'data'); return false; });
+    for (let i = 0; i < samples.length; i += 2048) receiver.push(samples.subarray(i, i+2048));
+    return kinds;
+  })()`);
+  assert.deepEqual(Array.from(kinds), ['poll', 'data', 'complete']);
+});
+
+test('completed transfer retains zero-missing evidence and rejects duplicate data', () => {
+  const a = app();
+  const result = a.run(`(() => {
+    const asm = new FileAssembler();
+    const record = makeFileRecord('a.txt', Uint8Array.of(1, 2, 3));
+    const packet = {id: 9, count: 1, index: 0, block: record};
+    const result = asm.accept(packet);
+    return [result.content.length, asm.isComplete(9,1), asm.accept(packet),
+      asm.windowStatus(9,0,1,Uint8Array.of(128)).bitmap[0]];
+  })()`);
+  assert.deepEqual(Array.from(result), [3, true, null, 0]);
+});
+
+test('corrupt file never gains completion status', () => {
+  const a = app();
+  assert.equal(a.run(`(() => {
+    const asm = new FileAssembler();
+    const record = makeFileRecord('x', Uint8Array.of(1)); record[record.length-1] ^= 1;
+    try { asm.accept({id:1, count:1, index:0, block:record}); } catch {}
+    return asm.isComplete(1,1);
+  })()`), false);
+});
+
+test('old v1 controls without capability flags still decode', () => {
+  const a = app();
+  assert.deepEqual(Array.from(a.run(`(() => {
+    const packet = controlPacket({kind:'report',id:9,seq:3,start:0,size:64,count:64,bitmap:new Uint8Array(8)});
+    packet[14]=0; view(packet).setUint32(PACKET-4,crc32(packet.subarray(0,PACKET-4)),true);
+    const result = demodulatePacket(modulateFrame(packet,CONTROL_PROFILE),0);
+    return [result.kind, result.supportsShort, result.short];
+  })()`)), ['report',false,false]);
+});
+
+test('CRC detects damaged control contents and invalid short versions are rejected', () => {
+  const a = app();
+  assert.equal(a.run(`(() => {
+    const packet=controlPacket({kind:'report',short:true,id:1,seq:1,start:0,size:64,count:64,bitmap:new Uint8Array(8)});
+    packet[HEADER+CONTROL_HEAD] ^= 128;
+    return demodulatePacket(modulateFrame(packet,SHORT_CONTROL_PROFILE),0);
+  })()`), null);
+  assert.equal(a.run(`(() => {
+    const packet=controlPacket({kind:'report',short:true,id:1,seq:1,start:0,size:64,count:64,bitmap:new Uint8Array(8)});
+    packet[HEADER+1]=1;
+    return parseControl(packet);
+  })()`), null);
+});
+
+test('custom frequency bands and every modulation/FEC combination decode',()=>{
+ const a=app();
+ for(const [low,high] of [[1800,3600],[3125,9375],[11000,14000]])for(let mode=0;mode<4;mode++)for(let fec=0;fec<4;fec++){
+  assert.equal(a.run(`(()=>{const p=customProfile({low:${low},high:${high},fft:2048,cp:3,mode:${mode},fec:${fec}});
+   const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255);
+   const packet=demodulatePacket(modulatePacket(block,22,0,1,p),0,p);
+   return packet?.block.every((b,i)=>b===block[i]);})()`),true,`${low}-${high} mode${mode} fec${fec}`);
+ }
+});
+test('custom full and short frames stream through their explicit receivers',()=>{
+ const a=app();
+ for(const short of [false,true])assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:4000,fft:2048,cp:3,mode:0,fec:0},${short});
+  const frame=${short}?controlPacket({kind:'poll',short:true,id:1,seq:1,start:0,size:64,count:64,bitmap:new Uint8Array(8)}):buildPacket(CUSTOM_MAGIC,1,0,1,Uint8Array.of(42));
+  const wave=modulateFrame(frame,p),all=new Float32Array(wave.length+4096);all.set(wave,2048);
+  let received=0;const r=new Receiver(()=>{received++;return false;},p);
+  for(let i=0;i<all.length;i+=2048)r.push(all.subarray(i,i+2048));
+  return received;})()`),1);
+});
+test('frequency validation rejects invalid, too-narrow and nonfinite bands',()=>{
+ const a=app();
+ for(const spec of [
+  {low:4000,high:2000,fft:2048,cp:3,mode:0,fec:0},
+  {low:2000,high:2100,fft:512,cp:3,mode:0,fec:0},
+  {low:2000,high:24000,fft:2048,cp:3,mode:0,fec:0},
+  {low:2000,high:4000,fft:1000,cp:3,mode:0,fec:0}
+ ])assert.throws(()=>a.run(`customProfile(${JSON.stringify(spec)})`));
+});
+test('fragmented requests reassemble out of order and reject duplicate delivery',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const body={sid:'abcdef',data:'中文'.repeat(500)},packets=rpcPackets(body),assembler=new MessageAssembler();
+  let result;
+  for(const bytes of packets.reverse()){
+   const f=view(bytes),packet={id:f.getUint32(4,true),index:f.getUint16(8,true),count:f.getUint16(10,true),block:bytes.slice(HEADER,HEADER+f.getUint16(12,true))};
+   result=assembler.accept(packet)||result;
+   if(assembler.accept(packet)!==null)throw new Error('duplicate');
+  }
+  return JSON.stringify(result)===JSON.stringify(body);})()`),true);
+});
+test('parallel bootstrap and negotiated decoders handle alternating full, short and fallback frames',()=>{
+ const a=app();const result=a.run(`(()=>{
+  const contact=customProfile({low:2000,high:4000,fft:2048,cp:3,mode:0,fec:0});
+  const short=customProfile(contact.spec,true),data=customProfile({low:2500,high:6500,fft:1024,cp:3,mode:2,fec:0});
+  const fallback=customProfile({...data.spec,mode:0});
+  const waves=[modulateFrame(rpcPackets({v:3,type:'request'})[0],contact),
+    modulatePacket(new Uint8Array(512),55,0,3,data),modulatePacket(new Uint8Array(512),55,1,3,data),
+    modulatePacket(Uint8Array.of(42),55,2,3,fallback),
+    modulateFrame(controlPacket({kind:'poll',short:true,id:55,seq:7,start:0,size:3,count:3,bitmap:Uint8Array.of(224)}),short)];
+  const all=new Float32Array(waves.reduce((sum,w)=>sum+w.length+24000,0));let at=0;
+  for(const wave of waves){all.set(wave,at);at+=wave.length+24000;}
+  const found=[];const receivers=[contact,short,data,fallback].map(p=>new Receiver(packet=>{
+    found.push(packet.message?'message':packet.control?'poll':packet.index);return false;},p));
+  for(let i=0;i<all.length;i+=2048)for(const r of receivers)r.push(all.subarray(i,i+2048));
+  return found;})()`);
+ assert.deepEqual(Array.from(result),['message',0,1,2,'poll']);
+});

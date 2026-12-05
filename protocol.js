@@ -1,0 +1,380 @@
+'use strict';
+// This rendezvous channel is intentionally narrow and immutable on both roles.
+const CONTACT_SPEC = Object.freeze({low:2000, high:4000, fft:2048, cp:3, mode:0, fec:0});
+const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
+const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
+const PROTOCOL_VERSION = 3;
+const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+function aborted(signal) { if (signal?.aborted) throw new Error('传输已取消。'); }
+function timeoutFor(profile, frames = 1) { return Math.ceil((profile.frame / RATE * frames + 3) * 1000); }
+function sessionId() { return randomId().toString(16).padStart(8,'0') + randomId().toString(16).padStart(8,'0'); }
+function validateTransferOptions(value = {}) {
+  const spec = validateSpec(value.spec);
+  const window = value.window;
+  if (!Number.isInteger(window) || window < 1 || window > 16 || typeof value.adaptive !== 'boolean') throw new Error('传输窗口参数无效。');
+  // Validate fallback profiles before accepting the session, too.
+  transferProfiles(spec, value.adaptive);
+  return {spec, window, adaptive:value.adaptive};
+}
+function validateFileInfo(info) {
+  if (!info || !Number.isInteger(info.id) || info.id < 0 || info.id > 0xffffffff ||
+      !Number.isInteger(info.size) || info.size < 0 || info.size > MAX_FILE ||
+      typeof info.name !== 'string' || !info.name || info.name.includes('/') || info.name.includes('\\') ||
+      new TextEncoder().encode(info.name).length > MAX_NAME || !Number.isInteger(info.count) ||
+      info.count !== Math.ceil((FILE_HEADER + new TextEncoder().encode(info.name).length + info.size) / PAYLOAD)) {
+    throw new Error('文件描述无效。');
+  }
+  cachePath(info.name);
+  return info;
+}
+class ReliableTransfer {
+  constructor(node, session) {
+    this.node=node; this.session=session; this.status=new Uint8Array(session.info.count);
+    this.retries=new Uint8Array(session.info.count); this.seq=randomId() & 65535;
+    this.window=session.options.window; this.clean=0; this.silent=0; this.probe=0; this.resent=0;
+    this.complete=false; this.sent=0;
+  }
+  report() {
+    const known = Array.from(this.status).filter(s=>s===1).length;
+    this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent});
+  }
+  async send(indexes, retry=false) {
+    const s=this.session; aborted(s.abort.signal);
+    const profiles=transferProfiles(s.options.spec,s.options.adaptive);
+    const repeated=indexes.some(i=>this.retries[i]>0);
+    const profile=profiles[Math.min(profiles.length-1,retry ? (repeated ? 2 : 1) : 0)];
+    await this.node.transport.sendData(s.record,s.info,indexes,profile,s.abort.signal,()=> {
+      if (retry) this.resent++; else this.sent++;
+      this.report(); this.node.touch(s);
+    });
+    if (retry) for (const i of indexes) this.retries[i]++;
+  }
+  async query(indexes, span) {
+    const bitmap=new Uint8Array(Math.ceil(span.size/8));
+    for (const index of indexes) setBit(bitmap,index-span.start);
+    const frame={kind:'poll',short:true,id:this.session.info.id,count:this.status.length,
+      seq:this.seq=(this.seq+1)&65535,start:span.start,size:span.size,bitmap};
+    const response=await this.node.poll(frame,this.session);
+    if (!response) { this.silent++; return null; }
+    this.silent=0;
+    if (response.kind==='complete') {
+      this.complete=true; this.status.fill(1); this.report(); return [];
+    }
+    const missing=[];
+    for (const index of indexes) {
+      const absent=getBit(response.bitmap,index-span.start);
+      this.status[index]=absent ? 2 : 1; if (absent) missing.push(index);
+    }
+    this.report(); return missing;
+  }
+  async repair(indexes, span) {
+    let targets=indexes.filter(i=>this.status[i]!==1), clean=true;
+    for (let round=0; targets.length && round<=MAX_RESENDS; round++) {
+      aborted(this.session.abort.signal);
+      const missing=await this.query(targets,span);
+      if (missing===null) return false;
+      if (!missing.length) return clean;
+      clean=false;
+      if (round===MAX_RESENDS) return false;
+      await this.send(missing,true); targets=missing;
+    }
+    return clean;
+  }
+  async run() {
+    const windows=[]; let offset=0;
+    while (offset<this.status.length && !this.complete) {
+      const size=Math.min(this.window*PACKETS_PER_CHUNK,this.status.length-offset);
+      const indexes=Array.from({length:size},(_,i)=>offset+i), span={start:offset,size};
+      windows.push({indexes,span}); await this.send(indexes);
+      if (this.silent<2 || ++this.probe>=3 || offset+size===this.status.length) {
+        this.probe=0;
+        const clean=await this.repair(indexes,span);
+        if (this.session.options.adaptive) {
+          this.clean=clean ? this.clean+1 : 0;
+          if (!clean) this.window=Math.max(1,Math.floor(this.window/2));
+          else if (this.clean>=2) { this.window=Math.min(16,this.window*2); this.clean=0; }
+        }
+      }
+      offset+=size;
+    }
+    let silentRepairs=0;
+    for (const {indexes,span} of windows) {
+      if (this.complete) break;
+      if (indexes.every(i=>this.status[i]===1)) continue;
+      const before=this.silent;
+      await this.repair(indexes,span);
+      silentRepairs=this.silent>before ? silentRepairs+1 : 0;
+      if (silentRepairs>=2) break;
+    }
+    return {complete:this.complete, unresolved:Array.from(this.status).filter(s=>s!==1).length};
+  }
+}
+class SoundNode {
+  constructor({role,transport,cache=null,onStatus=()=>{},onProgress=()=>{},onCache=()=>{},rpcTimeout=null}) {
+    Object.assign(this,{role,transport,cache,onStatus,onProgress,onCache,rpcTimeout});
+    this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
+    this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
+  }
+  status(text) { this.onStatus(text); }
+  progress(value) { this.onProgress(value); }
+  profiles(session=null) {
+    const profiles=[CONTACT_PROFILE,CONTACT_SHORT];
+    if (session) profiles.push(...transferProfiles(session.options.spec,session.options.adaptive));
+    this.transport.setProfiles(profiles);
+  }
+  async start() {
+    if (this.running) return;
+    this.profiles(); await this.transport.start(packet=>this.receive(packet)); this.running=true;
+    this.status(this.role==='server' ? '服务端静默监听中，等待客户端请求。' : '客户端已准备好。');
+  }
+  touch(session) {
+    if (this.role!=='server' || this.active!==session) return;
+    clearTimeout(this.lease);
+    const longest=Math.max(...transferProfiles(session.options.spec,session.options.adaptive).map(p=>p.frame/RATE));
+    this.lease=setTimeout(()=>this.release(session,'会话空闲超时，恢复静默监听。'),Math.max(180000,longest*4000));
+  }
+  newSession(sid, options) {
+    return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
+      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
+  }
+  async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_PROFILE,signal); }
+  async call(method, params, session, attempts=3) {
+    const rid=randomId(), key=session.sid+':'+rid;
+    const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
+    for (let attempt=0; attempt<attempts; attempt++) {
+      aborted(session.abort.signal);
+      let resolve,reject;
+      const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
+      // Avoid a transient unhandled rejection if cancellation arrives during audio playback.
+      promise.catch(()=>{});
+      const pending={resolve,reject,method,session,timer:0}; this.pending.set(key,pending);
+      try {
+        await this.emit(message,session.abort.signal);
+        if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
+          this.rpcTimeout ?? timeoutFor(CONTACT_PROFILE,4));
+        const result=await promise;
+        if (result) {
+          if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
+          return result.data;
+        }
+      } finally { clearTimeout(pending.timer); if(this.pending.get(key)===pending)this.pending.delete(key); }
+    }
+    throw new Error('服务端未应答，请确认其已开启监听，并调整设备距离或音量后重试。');
+  }
+  receive(packet) {
+    if (!this.running || !packet) return;
+    if (packet.message) {
+      const message=this.messages.accept(packet);
+      if(message) this.message(message).catch(error=>this.status(error.message));
+      return;
+    }
+    const s=this.active;
+    if (!s || s.abort.signal.aborted || !s.info || packet.id!==s.info.id || packet.count!==s.info.count) return;
+    this.touch(s);
+    if (packet.control) {
+      if (packet.kind==='poll' && s.direction==='receive') this.answerPoll(packet,s).catch(error=>this.fail(s,error));
+      else if (this.pollWait && ['report','complete'].includes(packet.kind)) {
+        const w=this.pollWait;
+        if(w.session===s && packet.seq===w.frame.seq && packet.start===w.frame.start && packet.size===w.frame.size) w.resolve(packet);
+      }
+      return;
+    }
+    if(s.direction!=='receive' || !s.started || s.save || s.result) return;
+    // An actual data packet also proves START succeeded if STARTED was lost.
+    for(const p of this.pending.values()) if(p.session===s && p.method==='START') p.resolve({ok:true,data:{started:true}});
+    try {
+      const result=s.assembler.accept(packet);
+      if(!result)return;
+      this.progress({phase:'接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
+      if(result.content) {
+        if(result.name!==s.info.name || result.content.length!==s.info.size) throw new Error('文件与协商的信息不一致。');
+        s.status='saving';
+        s.save=this.finishReceive(s,result).catch(error=>this.fail(s,error));
+      }
+    } catch(error) { this.fail(s,error); }
+  }
+  async finishReceive(s,result) {
+    if(this.role==='server') {
+      const saved=await this.cache.write(s.info.name,result.content);
+      s.result={saved,size:result.content.length};
+      await Promise.resolve(this.onCache()).catch(()=>{});
+    } else s.result=result;
+    s.status='complete'; if (s.abort.signal.aborted || this.active!==s) return;
+    this.status(this.role==='server' ? '文件已校验并写入缓存：'+s.result.saved : '文件校验成功，正在确认完成。');
+  }
+  fail(s,error) { s.error=error.message; s.status='failed'; this.status(error.message); }
+  async answerPoll(poll,s) {
+    if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
+    s.answering=true;
+    try {
+      const status=s.assembler.windowStatus(poll.id,poll.start,poll.size,poll.bitmap);
+      const frame={...poll,kind:s.status==='complete' ? 'complete':'report',received:status.received,bitmap:status.bitmap,short:true};
+      await this.transport.sendControl(frame,CONTACT_SHORT,s.abort.signal);
+      if(frame.kind==='complete')s.completionSent=true;
+    } finally { s.answering=false; }
+  }
+  async poll(frame,session) {
+    for(let attempt=0;attempt<2;attempt++) {
+      aborted(session.abort.signal);
+      let resolve; const promise=new Promise(done=>{resolve=done;});
+      const w={frame,session,resolve,timer:0}; this.pollWait=w;
+      try {
+        await this.transport.sendControl(frame,CONTACT_SHORT,session.abort.signal);
+        w.timer=setTimeout(()=>resolve(null),this.rpcTimeout ?? timeoutFor(CONTACT_SHORT));
+        const response=await promise; aborted(session.abort.signal);
+        if(response)return response;
+      } finally {clearTimeout(w.timer);if(this.pollWait===w)this.pollWait=null;}
+    }
+    return null;
+  }
+  async message(m) {
+    if(!m || m.v!==PROTOCOL_VERSION || !/^[0-9a-f]{16}$/.test(m.sid) ||
+      !Number.isInteger(m.rid) || m.rid<0 || m.rid>0xffffffff)return;
+    const key=m.sid+':'+m.rid;
+    if(m.type==='response') { const p=this.pending.get(key); if(p)p.resolve(m); return; }
+    if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
+    // One cached computation per request ID prevents repeated uploads/starts on retry.
+    if(!this.responses.has(key)) {
+      if(this.responses.size>=64)this.responses.delete(this.responses.keys().next().value);
+      this.responses.set(key,this.handleRequest(m).catch(error=>({data:null,error:error.message})));
+    }
+    const result=await this.responses.get(key);
+    await this.emit({v:PROTOCOL_VERSION,type:'response',sid:m.sid,rid:m.rid,ok:!result.error,
+      ...(result.error?{error:result.error}:{data:result.data})});
+    if(result.after)result.after();
+  }
+  async handleRequest(m) {
+    let s=this.active;
+    if(m.method==='HELLO') {
+      if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
+      if(!s) {
+        if(!this.cache)throw new Error('服务端尚未设置缓存目录。');
+        if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
+        const p=m.params || {}, options=validateTransferOptions(p);
+        if(!['list','get','put'].includes(p.op))throw new Error('请求类型无效。');
+        s=this.newSession(m.sid,options); s.op=p.op; this.active=s; this.touch(s);
+        this.status('收到客户端请求，正在准备'+(p.op==='list'?'文件列表':p.op==='get'?'下载文件':'接收上传')+'。');
+        s.preparing=(async()=>{
+          if(p.op==='put') {
+            s.info=validateFileInfo({...p.file,id:randomId()});s.direction='receive';
+          } else {
+            let name,content;
+            if(p.op==='list') {
+              name='files.json'; content=new TextEncoder().encode(JSON.stringify({v:1,files:await this.cache.list()}));
+            } else {
+              const path=cachePath(p.path), file=await this.cache.read(path);
+              if(file.size>MAX_FILE)throw new Error('该文件超过 8 MiB，无法传输。');
+              name=path.split('/').pop(); content=new Uint8Array(await file.arrayBuffer());
+            }
+            s.record=makeFileRecord(name,content);
+            s.info=validateFileInfo({id:randomId(),name,size:content.length,count:Math.ceil(s.record.length/PAYLOAD)});
+            s.direction='send';
+          }
+          aborted(s.abort.signal); s.status='ready'; this.profiles(s);
+        })();
+        try {await s.preparing;}catch(error){this.release(s,'请求失败，恢复静默监听。');throw error;}
+      } else await s.preparing;
+      return {data:{info:s.info,options:s.options}};
+    }
+    if(!s || s.sid!==m.sid) {
+      const closed=this.closed.get(m.sid);
+      if(closed && ['STATUS','CLOSE','ABORT'].includes(m.method))return {data:closed};
+      throw new Error('会话已结束或不存在。');
+    }
+    this.touch(s);
+    if(m.method==='START') {
+      if(s.status==='preparing')await s.preparing;
+      s.started=true;
+      return {data:{started:true},after:()=>{
+        if(s.direction==='send' && !s.task && !s.abort.signal.aborted) {
+          s.status='transferring';s.sender=new ReliableTransfer(this,s);
+          s.task=s.sender.run().then(result=>{
+            if(!s.abort.signal.aborted)s.status=result.complete?'complete':'unconfirmed';
+          }).catch(error=>{if(!s.abort.signal.aborted)this.fail(s,error);});
+        }
+      }};
+    }
+    if(m.method==='STATUS')return {data:{status:s.status,error:s.error,result:s.direction==='receive'?s.result:null}};
+    if(m.method==='CLOSE' || m.method==='ABORT') {
+      if(m.method==='CLOSE' && s.direction==='receive' && s.status!=='complete')throw new Error(s.error || '文件尚未写入缓存。');
+      return {data:{closed:true},after:()=>this.release(s,'会话结束，服务端恢复静默监听。')};
+    }
+    throw new Error('不支持的请求。');
+  }
+  release(s,text) {
+    if(this.active!==s)return;
+    s.abort.abort(); this.transport.cancel();
+    if(this.pollWait?.session===s)this.pollWait.resolve(null);
+    for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
+    clearTimeout(this.lease); this.lease=0;
+    if(this.closed.size>=8)this.closed.delete(this.closed.keys().next().value);
+    this.closed.set(s.sid,{status:s.status,result:s.direction==='receive'&&this.role==='server'?s.result:null,closed:true});
+    this.active=null; this.profiles(); this.status(text);
+  }
+  async transact(op,options,fileOrPath=null) {
+    if(this.role!=='client' || this.active)throw new Error('当前不能发起新请求。');
+    const s=this.newSession(sessionId(),validateTransferOptions(options));this.active=s; s.op=op;
+    try {
+      await this.start(); let file;
+      if(op==='put') {
+        if(!fileOrPath || fileOrPath.size>MAX_FILE)throw new Error('请选择 8 MiB 以内的文件。');
+        s.record=makeFileRecord(fileOrPath.name,new Uint8Array(await fileOrPath.arrayBuffer()));
+        file={name:fileOrPath.name,size:fileOrPath.size,count:Math.ceil(s.record.length/PAYLOAD)};
+      }
+      this.status('正在用固定联络信道请求服务端…');
+      const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:cachePath(fileOrPath)}:{})},s);
+      s.info=validateFileInfo(offer.info);
+      if(JSON.stringify(validateTransferOptions(offer.options))!==JSON.stringify(s.options))throw new Error('服务端返回了不同的传输参数。');
+      if(op==='put' && (s.info.name!==file.name || s.info.size!==file.size || s.info.count!==file.count))throw new Error('服务端返回的文件描述不匹配。');
+      s.direction=op==='put'?'send':'receive';s.started=true;this.profiles(s);
+      s.status='transferring';await this.call('START',{},s);
+      let output;
+      if(op==='put') {
+        s.sender=new ReliableTransfer(this,s); const sent=await s.sender.run();
+        if(sent.unresolved && !sent.complete)throw new Error('仍有缺包或未确认包，请重新上传。');
+        for(let i=0;i<12;i++) {
+          const status=await this.call('STATUS',{},s);
+          if(status.status==='failed')throw new Error(status.error);
+          if(status.status==='complete'){output=status.result;break;}
+          await waitMs(1000);aborted(s.abort.signal);
+        }
+        if(!output)throw new Error('未获得服务端写入缓存的确认。');
+      } else {
+        const timeout=Math.max(180000,s.info.count*customProfile(s.options.spec).frame/RATE*1000*12);
+        const deadline=Date.now()+timeout;
+        while(!s.completionSent) {
+          aborted(s.abort.signal);if(s.error)throw new Error(s.error);
+          if(Date.now()>deadline)throw new Error('文件接收超时，请重新请求。');
+          await waitMs(100);
+        }
+        output=s.result;
+        if(op==='list') {
+          const manifest=JSON.parse(new TextDecoder().decode(output.content));
+          if(manifest.v!==1 || !Array.isArray(manifest.files) || manifest.files.length>10000)throw new Error('文件列表格式错误。');
+          for(const entry of manifest.files)if(!Number.isSafeInteger(entry.size)||entry.size<0)throw new Error('文件列表大小无效。');else cachePath(entry.path);
+          output=manifest.files;
+        }
+      }
+      await this.call('CLOSE',{},s);
+      this.release(s,op==='put'?'上传成功，服务端已写入缓存。':op==='list'?'已获取服务端文件列表。':'下载成功，文件校验通过。');
+      return output;
+    } catch(error) {await this.cancel(error.message);throw error;}
+  }
+  async cancel(reason='传输已取消。') {
+    // The UI and the transfer's catch block can cancel concurrently. Both must
+    // wait for the same remote release handshake before closing the microphone.
+    if(this.cancelling)return this.cancelling;
+    const s=this.active;if(!s)return;
+    this.release(s,reason);
+    const notice={sid:s.sid,abort:new AbortController()};
+    const job=this.role==='client'&&this.running ? this.call('ABORT',{},notice,1).catch(()=>{}) : Promise.resolve();
+    this.cancelling=job;
+    try{await job;}finally{if(this.cancelling===job)this.cancelling=null;}
+  }
+
+  async stop(quiet=false) {
+    const s=this.active;if(s)this.release(s,'已停止。');
+    clearTimeout(this.lease);this.running=false;await this.transport.stop();
+    if(!quiet)this.status('已停止监听。');
+  }
+}
