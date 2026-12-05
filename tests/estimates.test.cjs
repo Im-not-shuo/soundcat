@@ -59,3 +59,14 @@ test('closing ETA includes four control messages and a quiet listening interval'
   assert.equal(api.closingSeconds(fast),4*message+linger);
  }
 });
+
+test('full duplex ETA overlaps data and ACK costs and retains unconfirmed feedback time',()=>{
+ const api=setup(),fast={low:2000,high:22000,fft:512,cp:0,mode:6,fec:3};
+ const model=new api.TransferEstimate(100,fast,undefined,{fullDuplex:true,now:()=>0});
+ const ack=api.CONTACT_SHORT.frame/48000+0.02;
+ assert.equal(model.sample(0).seconds,100*ack);
+ assert.equal(model.sample(100,{confirmed:99}).seconds,ack);
+ assert.equal(model.sample(100,{confirmed:100}).seconds,0);
+ assert.match(model.sample(0).note,/ACK/);
+ assert.ok(api.probeSeconds(fast,8,'both',true,true)<api.probeSeconds(fast,8));
+});

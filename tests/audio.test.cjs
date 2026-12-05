@@ -1,5 +1,23 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+test('interrupted audio resumes its existing context without reopening the microphone',async()=>{
+ const context=vm.createContext({});vm.runInContext(fs.readFileSync(path.join(__dirname,'../audio.js'),'utf8'),context);
+ const AudioTransport=vm.runInContext('AudioTransport',context),states=[],audio=new AudioTransport({onState:state=>states.push(state)});
+ let resumed=0,notify;
+ audio.context={state:'interrupted',addEventListener(type,fn){assert.equal(type,'statechange');notify=fn;},
+  async resume(){resumed++;this.state='running';notify();}};
+ const original=audio.context;audio.watchState();assert.equal(await audio.resume(),true);
+ assert.equal(audio.context,original);assert.equal(resumed,1);assert.deepEqual(states,['running']);
+ assert.equal(await audio.resume(),true);assert.equal(resumed,1);
+ original.state='closed';assert.equal(await audio.resume(),false);assert.equal(resumed,1);
+ audio.context=null;assert.equal(await audio.resume(),false);
+});
+test('late audio resume cannot claim a stopped or replacement context has recovered',async()=>{
+ const context=vm.createContext({});vm.runInContext(fs.readFileSync(path.join(__dirname,'../audio.js'),'utf8'),context);
+ const AudioTransport=vm.runInContext('AudioTransport',context),audio=new AudioTransport();let resolve;
+ audio.context={state:'suspended',resume:()=>new Promise(done=>{resolve=done;})};
+ const task=audio.resume();audio.context={state:'running'};resolve();assert.equal(await task,false);
+});
 test('playback-only audio queues frames without asking for microphone access and stops cleanly',async()=>{
  let opened=0,resumed=0,closed=0;
  class Context{constructor(){opened++;this.state='suspended';}async resume(){resumed++;this.state='running';}async close(){closed++;this.state='closed';}}
@@ -28,4 +46,78 @@ test('audio uses shorter guards only for fast tuning messages and explicitly mar
  await audio.sendData(record,info,[0],api.CONTACT_PROFILE,undefined,()=>{});assert.deepEqual(calls.pop(),[0.8,0]);
  await audio.sendControl({kind:'poll',short:true,id:1,seq:1,start:0,size:1,count:1,bitmap:Uint8Array.of(128)},api.CONTACT_SHORT);
  assert.deepEqual(calls.pop(),[undefined,undefined]); // play() retains its ordinary default guards.
+});
+
+for(const fullDuplex of [false,true])test((fullDuplex?'full':'half')+' duplex capture during playback preserves the intended receive behavior',async()=>{
+ const node=()=>({connect(target){return target;},disconnect(){}});
+ const track={getSettings:()=>({sampleRate:48000}),addEventListener(){},stop(){}};
+ class Context {
+  constructor(){this.sampleRate=48000;this.state='running';this.destination=node();}
+  async resume(){}async close(){this.state='closed';}
+  createMediaStreamSource(){return node();}createGain(){return {...node(),gain:{value:1}};}
+  createScriptProcessor(){return node();}
+ }
+ class Receiver {constructor(){this.chunks=0;}push(){this.chunks++;}}
+ const context=vm.createContext({window:{AudioContext:Context},navigator:{mediaDevices:{getUserMedia:async()=>({getAudioTracks:()=>[track],getTracks:()=>[track]})}},
+  RATE:48000,Receiver,Resampler:class{push(samples){return samples;}},aborted:()=>{}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','audio.js'),'utf8'),context);
+ const AudioTransport=vm.runInContext('AudioTransport',context),audio=new AudioTransport({fullDuplex});
+ audio.setProfiles([{key:'data'}]);await audio.start(()=>{});
+ const receiver=audio.receivers[0],capture=()=>audio.processor.onaudioprocess({inputBuffer:{getChannelData:()=>new Float32Array(2048)}});
+ capture();await audio.enqueue(async()=>{assert.equal(audio.transmitting,true);capture();capture();});
+ assert.equal(receiver.chunks,fullDuplex?3:1);
+ assert.equal(audio.receivers[0]===receiver,fullDuplex);
+ capture();assert.equal(audio.receivers[0].chunks,fullDuplex?4:1);await audio.stop();
+});
+test('full duplex ACK playback has no half-duplex turn-around guard',async()=>{
+ const context=vm.createContext({TextEncoder,TextDecoder});
+ for(const name of ['modem.js','protocol.js','audio.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',name),'utf8'),context);
+ const api=vm.runInContext('({AudioTransport,CONTACT_SHORT})',context),audio=new api.AudioTransport({fullDuplex:true});
+ audio.enqueue=async action=>action(()=>{});let timing;
+ audio.play=async(_wave,_check,...args)=>{timing=args;};
+ await audio.sendControl({kind:'ack',short:true,id:1,seq:1,start:1,size:1,count:2,received:1,bitmap:Uint8Array.of(0)},api.CONTACT_SHORT);
+ assert.deepEqual(timing,[0.02,0]);
+});
+
+test('spectrum observes input without speaker monitoring and routes scaled playback through output analyser',async()=>{
+ const nodes=[],events=[];let source;
+ const makeNode=kind=>{const node={kind,connections:[],connect(target){this.connections.push(target);return target;},disconnect(){this.connections=[];}};nodes.push(node);return node;};
+ const track={getSettings:()=>({sampleRate:16000}),addEventListener(){},stop(){}};
+ class Context {
+  constructor(){this.sampleRate=48000;this.state='running';this.currentTime=0;this.destination=makeNode('destination');}
+  async resume(){}async close(){this.state='closed';}
+  createMediaStreamSource(){return makeNode('input');}createGain(){return {...makeNode('silent'),gain:{value:1}};}
+  createScriptProcessor(){return makeNode('capture');}createAnalyser(){return makeNode('analyser');}
+  createBuffer(_channels,length,rate){const data=new Float32Array(length);return {duration:length/rate,getChannelData:()=>data};}
+  createBufferSource(){source=makeNode('source');source.start=()=>{this.currentTime=10;};source.stop=()=>{};return source;}
+ }
+ const context=vm.createContext({window:{AudioContext:Context},navigator:{mediaDevices:{getUserMedia:async()=>({getAudioTracks:()=>[track],getTracks:()=>[track]})}},
+  RATE:48000,Resampler:class{},Receiver:class{},aborted:()=>{}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','audio.js'),'utf8'),context);
+ const AudioTransport=vm.runInContext('AudioTransport',context),audio=new AudioTransport({gain:0.5,onSpectrum:value=>events.push(value)});
+ await audio.start(()=>{});const live=events.at(-1);
+ assert.equal(live.input,audio.inputAnalyser);assert.equal(live.output,audio.outputAnalyser);assert.equal(live.inputRate,16000);
+ assert.deepEqual(audio.input.connections,[audio.processor,audio.inputAnalyser]);
+ assert.deepEqual(audio.inputAnalyser.connections,[audio.silent]);assert.equal(audio.silent.gain.value,0);
+ assert.deepEqual(audio.outputAnalyser.connections,[audio.context.destination]);
+ let playedThrough;audio.context.createBufferSource=(()=>{const original=audio.context.createBufferSource.bind(audio.context);return ()=>{
+  const result=original(),start=result.start;result.start=()=>{playedThrough=[...result.connections];start();};return result;
+ };})();
+ await audio.play(Float32Array.of(1,-1),()=>{},0,0);
+ assert.deepEqual(playedThrough,[live.output]);assert.ok(Math.abs(source.buffer.getChannelData(0)[0]-0.325)<1e-6);
+ await audio.stop();assert.equal(events.at(-1),null);assert.equal(audio.inputAnalyser,null);assert.equal(audio.outputAnalyser,null);
+ assert.deepEqual(live.input.connections,[]);assert.deepEqual(live.output.connections,[]);
+});
+test('simplex playback spectrum starts without microphone access',async()=>{
+ const events=[];let microphoneCalls=0;
+ class Context {
+  constructor(){this.sampleRate=44100;this.state='running';this.destination={};}
+  async resume(){}async close(){this.state='closed';}
+  createAnalyser(){return {connect(){},disconnect(){}};}
+ }
+ const context=vm.createContext({RATE:48000,window:{AudioContext:Context},navigator:{mediaDevices:{getUserMedia(){microphoneCalls++;throw new Error('unexpected microphone');}}}});
+ vm.runInContext(fs.readFileSync(path.join(__dirname,'..','audio.js'),'utf8'),context);
+ const AudioTransport=vm.runInContext('AudioTransport',context),audio=new AudioTransport({onSpectrum:value=>events.push(value)});
+ await audio.startPlayback();assert.equal(microphoneCalls,0);assert.equal(events[0].input,null);assert.ok(events[0].output);
+ await audio.stop();assert.equal(events.at(-1),null);
 });

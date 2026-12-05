@@ -4,7 +4,7 @@ const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
-const PROTOCOL_VERSION = 11;
+const PROTOCOL_VERSION = 12;
 // Survive client-node replacement on this page so a late close reply can still
 // recover a lost final acknowledgement. Refreshing the page clears this cache.
 const recentCloseAcks = new Map();
@@ -22,11 +22,13 @@ function timeoutFor(profile, frames = 1) { return Math.ceil((profile.frame / RAT
 function sessionId() { return randomId().toString(16).padStart(8,'0') + randomId().toString(16).padStart(8,'0'); }
 function validateTransferOptions(value = {}) {
   const spec = validateSpec(value.spec);
+  const duplex=value.duplex??'half';
+  if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
   const window = value.window;
-  if (!Number.isInteger(window) || window < 1 || window > 16 || typeof value.adaptive !== 'boolean') throw new Error('传输窗口参数无效。');
+  if ((duplex==='half'&&(!Number.isInteger(window) || window < 1 || window > 16)) || typeof value.adaptive !== 'boolean') throw new Error('传输参数无效。');
   // Validate fallback profiles before accepting the session, too.
   transferProfiles(spec, value.adaptive);
-  return {spec, window, adaptive:value.adaptive};
+  return {spec, ...(duplex==='half'?{window}:{}), adaptive:value.adaptive,duplex};
 }
 function validateFileInfo(info) {
   if (!info || !Number.isInteger(info.id) || info.id < 0 || info.id > 0xffffffff ||
@@ -115,8 +117,79 @@ class ReliableTransfer {
     return {complete:this.complete, unresolved:this.status.length-this.known};
   }
 }
+// Bounded packets in flight, independent of the half-duplex query window.
+// Each ACK frees one slot immediately; missing ACKs retransmit only that packet.
+const FULL_FLIGHT = 8;
+const FULL_ACK_SECONDS = CONTACT_SHORT.frame/RATE+0.02;
+class FullDuplexTransfer extends ReliableTransfer {
+  constructor(node,session) {
+    super(node,session);this.inflight=new Map();this.next=0;this.wake=null;this.error=null;
+  }
+  finish() {
+    this.complete=true;this.status.fill(1);this.known=this.status.length;this.missing=0;
+    this.inflight.clear();this.wake?.();this.report();
+  }
+  acknowledge(frame) {
+    const index=frame.start;
+    if(!frame.short||frame.size!==1||frame.seq!==(index&65535)||!this.inflight.has(index)||
+      frame.bitmap?.some(byte=>byte!==0))return;
+    if(frame.kind==='reject')this.error=new Error('接收端文件校验或保存失败。');
+    else if(frame.received!==1)return;
+    else if(frame.kind==='complete') {if(this.next===this.status.length)this.finish();return;}
+    else if(frame.kind==='ack') {
+      this.inflight.delete(index);this.status[index]=1;this.known++;
+      this.report();
+    } else return;
+    this.wake?.();
+  }
+  async packet(index,retry) {
+    const s=this.session,profiles=transferProfiles(s.options.spec,s.options.adaptive);
+    const profile=profiles[Math.min(profiles.length-1,retry?1+this.retries[index]:0)];
+    // Register before playback: the ACK may arrive while sendData is pending.
+    this.inflight.set(index,Infinity);
+    const started=performance.now();this.frame=profile.frame/RATE;
+    await this.node.transport.sendData(s.record,s.info,[index],profile,s.abort.signal,()=>{
+      if(retry)this.resent++;else this.sent++;
+      this.report();this.node.touch(s);
+    },{lead:0.02,tail:0});
+    if(retry)this.retries[index]=Math.min(255,this.retries[index]+1);
+    if(this.inflight.has(index))this.inflight.set(index,performance.now()+
+      (this.node.rpcTimeout??Math.ceil((this.frame+FULL_FLIGHT*FULL_ACK_SECONDS+3)*1000)));
+    // Do not produce ACKs faster than the reverse channel can play them.
+    if(this.node.rpcTimeout===null&&!this.complete) {
+      const pause=FULL_ACK_SECONDS*1000-(performance.now()-started);
+      if(pause>0)await waitMs(pause,s.abort.signal);
+    }
+  }
+  async wait(ms) {
+    const signal=this.session.abort.signal;aborted(signal);
+    await new Promise(resolve=>{
+      const done=()=>{clearTimeout(timer);signal.removeEventListener('abort',done);this.wake=null;resolve();};
+      const timer=setTimeout(done,ms);this.wake=done;signal.addEventListener('abort',done,{once:true});
+    });
+  }
+  async run() {
+    this.node.beginEstimate(this.session);
+    while(!this.complete) {
+      aborted(this.session.abort.signal);if(this.error)throw this.error;
+      const expired=[...this.inflight].find(([,deadline])=>deadline<=performance.now());
+      if(expired) {
+        this.node.status('等待逐包 ACK，正在补发未确认包；可取消当前传输。');
+        await this.packet(expired[0],true);
+      } else if(this.next<this.status.length&&this.inflight.size<FULL_FLIGHT) {
+        await this.packet(this.next++,false);
+      } else {
+        // The final packet is acknowledged only after CRC and file acceptance.
+        await this.wait(Math.max(1,Math.min(...this.inflight.values())-performance.now()));
+      }
+    }
+    return {complete:true,unresolved:0};
+  }
+}
 class SoundNode {
-  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000}) {
+  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000,duplex='half'}) {
+    if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
+    this.duplex=duplex;transport.fullDuplex=duplex==='full';
     Object.assign(this,{role,transport,files,onStatus,onProgress,onEstimate,onReceived,rpcTimeout,retryDelay});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
@@ -127,7 +200,7 @@ class SoundNode {
   progress(value) { this.onProgress(value); }
   estimate(value) { this.estimateValue=value;this.onEstimate(value); }
   beginEstimate(s) {
-    if(!s.estimate)s.estimate=new TransferEstimate(s.info.count,s.options.spec,s.options.window);
+    if(!s.estimate)s.estimate=new TransferEstimate(s.info.count,s.options.spec,s.options.window,{fullDuplex:this.duplex==='full'});
     this.estimate(s.estimate.sample(0,{confirmed:0}));
   }
   profiles(session=null) {
@@ -154,19 +227,26 @@ class SoundNode {
     this.lease=setTimeout(()=>this.release(session,'会话空闲超时，恢复静默监听。'),Math.max(180000,longest*(session.op==='tune'?12000:4000)));
   }
   newSession(sid, options) {
+    options={...options,duplex:this.duplex};
     return {sid,options,abort:new AbortController(),assembler:new FileAssembler(),status:'preparing',
-      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null};
+      started:false,record:null,result:null,save:null,error:null,completionSent:false,task:null,
+      noiseBefore:this.transport.noiseProfile??null,tuningAccepted:false};
   }
   async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
+    const stage=({TUNE_BEGIN:'协商联络',TUNE_PREPARE:'试包准备',TUNE_DOWN:'下行试包与结果确认',
+      TUNE_RESULT:'双向试包最终结果确认',NOISE_BEGIN:'静默测量准备',NOISE_RESULT:'噪声结果确认',CLOSE:'关闭请求确认'})[method]||method;
+    const label=stage+'（'+method+'）';
     const rid=method==='CLOSE'&&this.clientClosing?.session===session?this.clientClosing.rid:randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
       aborted(session.abort.signal);
       if(session.op==='tune'||method==='CLOSE') {
         if(attempt)session.fast=false;
-        Object.assign(message,{compact:true,fast:session.op==='tune'&&session.fast!==false});
+        // Keep the same request ID when falling back to regular RPC: the peer
+        // must return the cached result, not replay probes or reset their score.
+        Object.assign(message,{compact:!method.startsWith('NOISE_')&&!(method.startsWith('TUNE_')&&attempt>=2),fast:session.op==='tune'&&session.fast!==false});
       }
       let resolve,reject;
       const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});
@@ -175,22 +255,28 @@ class SoundNode {
       const pending={resolve,reject,method,session,timer:0}; this.pending.set(key,pending);
       try {
         await this.emit(message,session.abort.signal);
+        const timeout=this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_RPC,['HELLO','STATUS'].includes(method)?12:4);
+        // Never retransmit a noise-control request inside the reserved quiet
+        // interval, even when the initial acknowledgement was lost.
         if (this.pending.get(key)===pending) pending.timer=setTimeout(()=>resolve(null),
-          this.rpcTimeout ?? responseTimeout ?? timeoutFor(CONTACT_RPC,['HELLO','STATUS'].includes(method)?12:4));
+          method.startsWith('NOISE_')?Math.max(timeout,this.transport.noiseRetryTimeout??6000):timeout);
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
+          if(attempt&&session.op==='tune')this.status(label+'：已恢复应答。');
           if(attempt&&this.active===session)this.estimate(priorEstimate);
           return result.data;
         }
       } finally { clearTimeout(pending.timer); if(this.pending.get(key)===pending)this.pending.delete(key); }
       if(attempts===Infinity) {
-        this.status('等待服务端确认，将持续重试；可取消当前传输。');
+        this.status(label+'：等待服务端确认，将持续重试'+(session.op==='tune'&&method.startsWith('TUNE_')?'结果请求，不重播试包；可取消协商。':'；可取消当前传输。'));
         await waitMs(this.retryDelay,session.abort.signal);
+      } else if(attempt+1<attempts) {
+        this.status(label+'：未收到应答，准备第 '+(attempt+2)+' 次请求。');
       }
-      if(this.active===session)this.estimate({kind:session.op==='tune'?'probe':'transfer',state:'等待应答，正在重试，暂无法估算'});
+      if(this.active===session)this.estimate({kind:session.op==='tune'?'probe':'transfer',state:label+'，等待应答，正在重试，暂无法估算'});
     }
-    throw new Error('服务端未应答，请确认其已开启监听，并调整设备距离或音量后重试。');
+    throw new Error(label+'：服务端未应答（已发送 '+attempts+' 次请求），请查看服务端最近状态并检查收发链路。');
   }
   receive(packet) {
     if (!this.running || !packet) return;
@@ -205,6 +291,7 @@ class SoundNode {
     if (!s || s.abort.signal.aborted || !s.info || packet.id!==s.info.id || packet.count!==s.info.count) return;
     this.touch(s);
     if (packet.control) {
+      if(this.duplex==='full') {if(s.direction==='send')s.sender?.acknowledge(packet);return;}
       if (packet.kind==='poll' && s.direction==='receive') this.answerPoll(packet,s).catch(error=>this.fail(s,error));
       else if (this.pollWait && ['report','complete'].includes(packet.kind)) {
         const w=this.pollWait;
@@ -212,7 +299,13 @@ class SoundNode {
       }
       return;
     }
-    if(s.direction!=='receive' || !s.started || s.save || s.result) return;
+    if(s.direction!=='receive' || !s.started) return;
+    if(this.duplex==='full' && (!Number.isInteger(packet.index)||packet.index<0||packet.index>=s.info.count||
+      !packet.block?.length||packet.block.length>PAYLOAD))return;
+    if(s.save || s.result || s.error) {
+      if(this.duplex==='full')this.answerAck(packet,s).catch(error=>this.fail(s,error));
+      return;
+    }
     // An actual data packet also proves START succeeded if STARTED was lost.
     for(const p of this.pending.values()) if(p.session===s && p.method==='START') p.resolve({ok:true,data:{started:true}});
     try {
@@ -228,6 +321,21 @@ class SoundNode {
         s.save=this.finishReceive(s,result).catch(error=>this.fail(s,error));
       }
     } catch(error) { this.fail(s,error); }
+    if(this.duplex==='full')this.answerAck(packet,s).catch(error=>this.fail(s,error));
+  }
+  async answerAck(packet,s) {
+    if(!s.acks)s.acks=new Map();
+    if(s.acks.has(packet.index))return s.acks.get(packet.index);
+    const job=(async()=>{
+      if(s.save)await s.save;
+      aborted(s.abort.signal);
+      const kind=s.error?'reject':s.status==='complete'?'complete':'ack';
+      await this.transport.sendControl({kind,short:true,id:s.info.id,count:s.info.count,
+        seq:packet.index&65535,start:packet.index,size:1,received:s.error?0:1,bitmap:new Uint8Array(1)},CONTACT_SHORT,s.abort.signal);
+      if(kind==='complete')s.completionSent=true;
+    })();
+    s.acks.set(packet.index,job);
+    try{await job;}finally{s.acks.delete(packet.index);}
   }
   async finishReceive(s,result) {
     if(this.role==='server') {
@@ -280,6 +388,7 @@ class SoundNode {
       const c=this.clientClosing;
       if(c&&c.session.sid===m.sid&&c.rid===m.rid) {
         c.fast=Boolean(m.fast);clearTimeout(c.timer);
+        this.status('四次挥手 3/4：已收到服务端关闭通知（CLOSE_FIN）。');
         // FIN also proves that the close request was accepted if step 2 was lost.
         this.pending.get(key)?.resolve({ok:true,data:{closing:true}});
         this.sendCloseAck(c).catch(c.reject);
@@ -289,11 +398,15 @@ class SoundNode {
       }
       return;
     }
-    if(m.type==='response') {const p=this.pending.get(key);if(p)p.resolve(m);return;}
+    if(m.type==='response') {
+      const p=this.pending.get(key);
+      if(p){if(p.method==='CLOSE'&&m.ok)this.status('四次挥手 2/4：服务端已确认关闭请求，等待关闭通知。');p.resolve(m);}
+      return;
+    }
     if(m.type!=='request' || this.role!=='server' || typeof m.method!=='string')return;
     if(m.method==='CLOSE_ACK') {
       const s=this.active;
-      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent)this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');
+      if(s?.sid===m.sid&&s.closing?.rid===m.rid&&s.closing.finSent){s.tuningAccepted=true;this.release(s,'已收到最终关闭确认，服务端恢复静默监听。');}
       return;
     }
     if(this.answeringRequests.has(key))return;
@@ -316,6 +429,7 @@ class SoundNode {
   async handleRequest(m) {
     let s=this.active;
     if(m.method==='TUNE_BEGIN') {
+      if((m.params?.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致，请都选择相同的双工模式。');
       if(s && (s.sid!==m.sid || s.op!=='tune'))throw new Error('服务端正在处理另一会话，请稍后重试。');
       if(!s) {
         if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
@@ -323,7 +437,9 @@ class SoundNode {
         s.op='tune';s.started=true;s.status='tuning';this.active=s;this.touch(s);
         this.status('正在与客户端自动协商传输参数。');
       }
-      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000}};
+      const noise=Boolean(m.params?.noise||this.transport.highpass?.mode==='auto');
+      if(noise&&!this.transport.measureNoise)throw new Error('服务端不支持静默噪声测量，请更新两端页面。');
+      return {data:{maxFrequency:this.transport.capabilities?.().maxFrequency??22000,duplex:this.duplex,...(noise?{noise:true}:{})}};
     }
     if(m.method==='HELLO') {
       if(s && s.sid!==m.sid)throw new Error('服务端正在处理另一会话，请稍后重试。');
@@ -331,6 +447,7 @@ class SoundNode {
         if(!this.files)throw new Error('服务端文件列表尚未就绪。');
         if(this.closed.has(m.sid))throw new Error('此会话已经结束，请重新发起请求。');
         const p=m.params || {}, options=validateTransferOptions(p);
+        if(options.duplex!==this.duplex)throw new Error('两端传输模式不一致，请都选择相同的双工模式。');
         this.transport.assertSpec?.(options.spec);
         if(!['list','get','put'].includes(p.op))throw new Error('请求类型无效。');
         s=this.newSession(m.sid,options); s.op=p.op; this.active=s; this.touch(s);
@@ -364,24 +481,48 @@ class SoundNode {
     }
     this.touch(s);
     if(s.closing&&!['CLOSE','ABORT','STATUS'].includes(m.method))throw new Error('会话正在关闭，等待最终确认。');
+    if(m.method==='NOISE_BEGIN') {
+      if(s.op!=='tune'||!this.transport.measureNoise||s.probe)throw new Error('当前不能开始静默噪声测量。');
+      return {data:{ready:true},after:()=>{
+        if(s.noiseTask||s.abort.signal.aborted||this.active!==s)return;
+        this.status('两端静默测量环境噪声，请保持周围环境不变。');
+        s.noiseTask=this.transport.measureNoise(s.abort.signal).catch(error=>{s.noiseError=error;return null;});
+      }};
+    }
+    if(m.method==='NOISE_RESULT') {
+      if(s.op!=='tune'||!s.noiseTask)throw new Error('尚未开始噪声测量。');
+      const measured=await s.noiseTask;aborted(s.abort.signal);
+      if(s.noiseError)throw s.noiseError;
+      this.transport.setNoiseProfile(measured);
+      this.status('环境噪声测量完成，等待双向试包验证。');
+      return {data:measured};
+    }
     if(m.method.startsWith('TUNE_')) {
       if(s.op!=='tune')throw new Error('当前不是参数协商会话。');
       if(m.method==='TUNE_PREPARE') {
         if(s.probe?.sending)throw new Error('上一组测试尚未结束。');
         const probe=createProbe(m.params);this.transport.assertSpec?.(probe.spec);
-        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction,m.fast!==false),note:'仅当前测试组；后续候选由客户端决定'});
-        s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false};this.profiles(s);
+        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction,m.fast!==false,this.duplex==='full'),note:'仅当前测试组；后续候选由客户端决定'});
+        s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false,duplex:this.duplex};this.profiles(s);
         return {data:{ready:true}};
       }
       const probe=s.probe;
       if(!probe || m.params?.id!==probe.id)throw new Error('测试标识不匹配。');
+      if(m.method==='TUNE_RESULT'&&this.duplex==='full') {
+        if(!probe.task)throw new Error('测试尚未开始。');
+        await probe.task;
+        this.status('正在返回双向试包最终统计（TUNE_RESULT），收到客户端 '+probe.seen.size+'/'+probe.count+' 包。');
+        return {data:{sent:true,received:probe.seen.size}};
+      }
       if(m.method==='TUNE_DOWN') {
         if(!probe.task) {
           probe.sending=true;
           probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{},m.fast?TUNE_DATA_TIMING:undefined))
             .finally(()=>{probe.sending=false;});
         }
-        await probe.task;this.estimate({kind:'probe',state:'本组播放结束，等待客户端下一步'});return {data:{sent:true,received:probe.seen.size}};
+        await probe.task;
+        this.status('本组试包播放结束，正在返回结果（TUNE_DOWN）。');
+        this.estimate({kind:'probe',state:'本组播放结束，等待客户端下一步'});return {data:{sent:true,received:probe.seen.size}};
       }
       throw new Error('不支持的协商请求。');
     }
@@ -393,7 +534,7 @@ class SoundNode {
       this.touch(s);
       return {data:{started:true},after:()=>{
         if(s.direction==='send' && !s.task && !s.abort.signal.aborted) {
-          s.status='transferring';s.sender=new ReliableTransfer(this,s);
+          s.status='transferring';s.sender=this.duplex==='full'?new FullDuplexTransfer(this,s):new ReliableTransfer(this,s);
           s.task=s.sender.run().then(result=>{
             if(!s.abort.signal.aborted)s.status=result.complete?'complete':'unconfirmed';
           }).catch(error=>{if(!s.abort.signal.aborted)this.fail(s,error);});
@@ -409,6 +550,7 @@ class SoundNode {
         // A verified receiver's CLOSE also confirms completion if its last
         // COMPLETE bitmap was lost. Stop the sender's outstanding query.
         if(this.pollWait?.session===s)this.pollWait.resolve({...this.pollWait.frame,kind:'complete'});
+        if(this.duplex==='full'&&s.direction==='send')s.sender?.finish();
         this.status('收到关闭请求，等待客户端最终关闭确认。');
         this.estimate({kind:s.op==='tune'?'probe':'transfer',state:'等待最终关闭确认'});
       }
@@ -460,7 +602,7 @@ class SoundNode {
       if(!recentCloseAcks.has(key)&&recentCloseAcks.size>=8)recentCloseAcks.delete(recentCloseAcks.keys().next().value);
       recentCloseAcks.set(key,ack);
       if(this.clientClosing!==c)return;
-      this.status('最终关闭确认已发送，短暂监听以处理重发。');
+      this.status('四次挥手 4/4：最终关闭确认已发送，短暂监听以处理重发。');
       this.estimate({kind:s.op==='tune'?'probe':'transfer',seconds:this.closeLingerDelay(c.fast)/1000,note:'关闭保护等待，收到重复通知会补发确认'});
       clearTimeout(c.timer);c.timer=setTimeout(c.resolve,this.closeLingerDelay(c.fast));
     })();
@@ -471,6 +613,7 @@ class SoundNode {
     const c={session:s,rid:randomId(),timer:0,ackTask:null,fast:s.op==='tune'&&s.fast!==false};
     const done=new Promise((resolve,reject)=>{c.resolve=resolve;c.reject=reject;});done.catch(()=>{});
     this.clientClosing=c;
+    this.status((s.op==='tune'?'试包结果已确认。':'')+'四次挥手 1/4：正在发送关闭请求（CLOSE）。');
     this.estimate({kind:s.op==='tune'?'probe':'transfer',seconds:closingSeconds(c.fast),note:'正在进行四次关闭确认'});
     try {
       await this.call('CLOSE',{},s,Infinity);
@@ -482,6 +625,7 @@ class SoundNode {
     clearTimeout(s.closing?.timer);
     if(this.clientClosing?.session===s){clearTimeout(this.clientClosing.timer);this.clientClosing.reject(new Error('关闭等待已取消。'));}
     s.abort.abort(); this.transport.cancel();
+    if(s.op==='tune'&&!s.tuningAccepted)this.transport.setNoiseProfile?.(s.noiseBefore);
     if(this.pollWait?.session===s)this.pollWait.resolve(null);
     for(const p of this.pending.values())if(p.session===s)p.reject(new Error('传输已取消。'));
     clearTimeout(this.lease); this.lease=0;
@@ -491,7 +635,8 @@ class SoundNode {
   }
   async transact(op,options,fileOrPath=null) {
     if(this.role!=='client' || this.active)throw new Error('当前不能发起新请求。');
-    const s=this.newSession(sessionId(),validateTransferOptions(options));this.active=s; s.op=op;
+    if(options.duplex!==undefined&&options.duplex!==this.duplex)throw new Error('传输参数与当前双工模式不一致。');
+    const s=this.newSession(sessionId(),validateTransferOptions({...options,duplex:this.duplex}));this.active=s; s.op=op;
     this.estimate({kind:'transfer',state:'正在联络，等待文件信息'});
     try {
       await this.start(); let file;
@@ -511,7 +656,7 @@ class SoundNode {
       s.status='transferring';await this.call('START',{},s);
       let output;
       if(op==='put') {
-        s.sender=new ReliableTransfer(this,s); const sent=await s.sender.run();
+        s.sender=this.duplex==='full'?new FullDuplexTransfer(this,s):new ReliableTransfer(this,s); const sent=await s.sender.run();
         this.estimate({kind:'transfer',state:'数据已发送，等待完成确认'});
         if(sent.unresolved && !sent.complete)throw new Error('仍有缺包或未确认包，请重新上传。');
         for(;;) {
@@ -546,11 +691,21 @@ class SoundNode {
   async probe(spec,count,session,direction='both') {
     aborted(session.abort.signal);
     const probe=createProbe({spec,count,id:randomId(),direction});this.transport.assertSpec?.(probe.spec);
-    session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false};this.profiles(session);
+    session.probe=probe;session.options={spec:probe.spec,window:4,adaptive:false,duplex:this.duplex};this.profiles(session);
     await this.call('TUNE_PREPARE',{spec:probe.spec,count,id:probe.id,direction},session);
-    if(direction!=='download')await this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{},session.fast!==false?TUNE_DATA_TIMING:undefined);
-    const up=await this.call('TUNE_DOWN',{id:probe.id},session,3,
-      timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_RPC,4));
+    const upload=()=>direction==='download'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(spec),session.abort.signal,()=>{},session.fast!==false?TUNE_DATA_TIMING:undefined);
+    const download=()=>{
+      this.status('等待服务端下行试包及结果确认（TUNE_DOWN），确认后才能结束本组测试。');
+      return this.call('TUNE_DOWN',{id:probe.id},session,Infinity,
+        timeoutFor(customProfile(spec),count)+timeoutFor(CONTACT_RPC,4));
+    };
+    let up;
+    if(this.duplex==='full') {
+      // Queue the trigger first, then play upload probes while receiving download.
+      await Promise.all([download(),upload()]);
+      this.status('双向试包已发送，等待服务端最终接收统计（TUNE_RESULT）。');
+      up=await this.call('TUNE_RESULT',{id:probe.id},session,Infinity);
+    } else {await upload();up=await download();}
     if(!Number.isInteger(up.received)||up.received<0||up.received>count)throw new Error('服务端测试结果无效。');
     return {up:up.received,down:probe.seen.size,count};
   }
@@ -560,13 +715,29 @@ class SoundNode {
     this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
       await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
-      const remote=await this.call('TUNE_BEGIN',{},s);
+      const wantsNoise=this.transport.highpass?.mode==='auto';
+      const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex,...(wantsNoise?{noise:true}:{})},s);
+      if((remote.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致。');
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
+      if(wantsNoise&&!remote.noise)throw new Error('对端不支持静默噪声测量，请更新两端页面。');
+      let noise;
+      if(remote.noise) {
+        if(!this.transport.measureNoise)throw new Error('本机不支持静默噪声测量。');
+        this.status('正在约定静默时段，两端将先测量环境噪声再发测试包。');
+        this.estimate({kind:'probe',state:'静默测量环境噪声，随后验证滤波与传输参数'});
+        await this.call('NOISE_BEGIN',{},s,3,6000);
+        const local=await this.transport.measureNoise(s.abort.signal);
+        const peer=await this.call('NOISE_RESULT',{},s,3,6000);
+        if(!peer||![peer.cutoff,peer.peakHz,peer.peakDb,peer.referenceDb].every(Number.isFinite)||peer.cutoff<0||peer.cutoff>500)throw new Error('服务端噪声测量结果无效。');
+        this.transport.setNoiseProfile(local);noise={local,remote:peer};
+        this.status('静默噪声测量完成，正在用双向试包验证接收滤波与传输参数。');
+      }
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
-      const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value));
+      const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value),this.duplex==='full');
       const result=await tuner.run(maximum,thorough);
+      if(noise)result.noise=noise;
       this.estimate({kind:'probe',seconds:closingSeconds(s.fast!==false),note:'等待协商结束确认'});
-      await this.closeSession(s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
+      await this.closeSession(s);s.tuningAccepted=true;this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}
   }

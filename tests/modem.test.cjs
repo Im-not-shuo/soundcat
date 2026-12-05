@@ -123,7 +123,7 @@ test('CRC detects damaged control contents and invalid short versions are reject
 
 test('custom frequency bands and every modulation/FEC combination decode',()=>{
  const a=app();
- for(const [low,high] of [[1800,3600],[3125,9375],[16000,22000]])for(let mode=0;mode<7;mode++)for(let fec=0;fec<4;fec++){
+ for(const [low,high] of [[1800,3600],[3125,9375],[16000,22000]])for(let mode=0;mode<9;mode++)for(let fec=0;fec<4;fec++){
   assert.equal(a.run(`(()=>{const p=customProfile({low:${low},high:${high},fft:2048,cp:3,mode:${mode},fec:${fec}});
    const block=Uint8Array.from({length:512},(_,i)=>(i*19)&255);
    const packet=demodulatePacket(modulatePacket(block,22,0,1,p),0,p);
@@ -179,7 +179,7 @@ test('parallel bootstrap and negotiated decoders handle alternating full, short 
 });
 test('QAM equalization tolerates frequency-selective echoes, attenuation, gain drift and noise',()=>{
  const a=app();
- for(const mode of [4,5,6])for(const size of [512,1024,2048,4096])assert.equal(a.run(`(()=>{
+ for(const mode of [4,5,6,7,8])for(const size of [512,1024,2048,4096])assert.equal(a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:${size},cp:1,mode:${mode},fec:0});
   const random=sequence(199),bytes=Uint8Array.from({length:512},()=>random()&255),wave=modulatePacket(bytes,8,0,1,p),g=p.geometry;
   // Change gain after training, independently for each payload OFDM symbol.
@@ -188,7 +188,7 @@ test('QAM equalization tolerates frequency-selective echoes, attenuation, gain d
    for(let j=from;j<from+g.symbol;j++)wave[j]*=gain;
   }
   const received=Float32Array.from(wave,(x,i)=>.25*(x+.2*(wave[i-17]||0)-.1*(wave[i-43]||0)));
-  const rms=Math.sqrt(received.reduce((sum,x)=>sum+x*x,0)/received.length),noise=rms/Math.pow(10,32/20);
+  const rms=Math.sqrt(received.reduce((sum,x)=>sum+x*x,0)/received.length),noise=rms/Math.pow(10,${mode===8?48:mode===7?40:32}/20);
   for(let i=0;i<received.length;i++){
    const u=(random()+1)/4294967297,v=(random()+1)/4294967297;
    received[i]+=noise*Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);
@@ -199,18 +199,20 @@ test('QAM equalization tolerates frequency-selective echoes, attenuation, gain d
 test('QAM increases payload capacity while preserving the legacy configuration format',()=>{
  const a=app();const result=a.run(`(()=>{
   const spec={low:2000,high:10000,fft:1024,cp:3,mode:2,fec:0};
-  return [2,4,5,6].map(mode=>{const p=customProfile({...spec,mode});return {bits:p.bitsPerCarrier,slots:p.slots,frame:p.frame,differential:p.differential};});
+  return [2,4,5,6,7,8].map(mode=>{const p=customProfile({...spec,mode});return {bits:p.bitsPerCarrier,slots:p.slots,frame:p.frame,differential:p.differential};});
  })()`);
- assert.deepEqual(Array.from(result,p=>p.bits),[2,4,6,8]);
+ assert.deepEqual(Array.from(result,p=>p.bits),[2,4,6,8,10,12]);
  assert.equal(result[1].slots,2*result[0].slots);assert.equal(result[2].slots,3*result[0].slots);
- assert.equal(result[3].slots,4*result[0].slots);
+ assert.equal(result[3].slots,4*result[0].slots);assert.equal(result[4].slots,5*result[0].slots);
+ assert.equal(result[5].slots,6*result[0].slots);assert.ok(result[5].frame<result[4].frame);
+ assert.ok(result[4].frame<result[3].frame);
  assert.ok(result[3].frame<result[2].frame&&result[2].frame<result[1].frame&&result[1].frame<result[0].frame);
  assert.ok(result.every(p=>!p.differential));
- for(const mode of [4,5,6])assert.throws(()=>a.run(`getProfile(1,1,3,${mode},0)`));
- assert.throws(()=>a.run('customProfile({low:2000,high:10000,fft:1024,cp:3,mode:7,fec:0})'));
+ for(const mode of [4,5,6,7,8])assert.throws(()=>a.run(`getProfile(1,1,3,${mode},0)`));
+ assert.throws(()=>a.run('customProfile({low:2000,high:10000,fft:1024,cp:3,mode:9,fec:0})'));
 });
 test('QAM short and full frames retain CRC rejection of corrupt contents',()=>{
- const a=app();for(const mode of [4,5,6])for(const short of [false,true])assert.equal(a.run(`(()=>{
+ const a=app();for(const mode of [4,5,6,7,8])for(const short of [false,true])assert.equal(a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:1024,cp:3,mode:${mode},fec:0},${short});
   const bytes=${short}?controlPacket({kind:'report',short:true,id:1,seq:1,start:0,size:1,count:1,bitmap:Uint8Array.of(0)}):buildPacket(CUSTOM_MAGIC,1,0,1,Uint8Array.of(42));
   bytes[HEADER]^=1;return demodulatePacket(modulateFrame(bytes,p),0,p);
@@ -219,7 +221,7 @@ test('QAM short and full frames retain CRC rejection of corrupt contents',()=>{
 test('streaming receivers decode all QAM fallback stages alongside the fixed contact channel',()=>{
  const a=app();const result=a.run(`(()=>{
   const contact=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0}),short=customProfile(contact.spec,true);
-  const data=transferProfiles({low:3000,high:14000,fft:1024,cp:0,mode:6,fec:3},true);
+  const data=transferProfiles({low:3000,high:14000,fft:1024,cp:0,mode:8,fec:3},true);
   const waves=[modulateFrame(rpcPackets({v:6,type:'request'})[0],contact),
    ...data.map((p,i)=>modulatePacket(new Uint8Array(512).fill(42),99,i,data.length,p)),
    modulateFrame(controlPacket({kind:'poll',short:true,id:99,seq:1,start:0,size:data.length,count:data.length,bitmap:new Uint8Array(1)}),short)];
@@ -231,7 +233,7 @@ test('streaming receivers decode all QAM fallback stages alongside the fixed con
   for(let i=0;i<all.length;i+=2048)for(const r of receivers)r.push(all.subarray(i,i+2048));
   return found;
  })()`);
- assert.deepEqual(Array.from(result),['message',6,5,4,2,0,'poll']);
+ assert.deepEqual(Array.from(result),['message',8,7,6,5,4,2,0,'poll']);
 });
 
 test('compact fragmented RPC decodes from streaming audio with Unicode and duplicate fragments',()=>{
@@ -258,9 +260,9 @@ test('binary tuning messages preserve all fields through 64-byte waveform frames
  const a=app();const result=a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true),sid='00000000ffffffff';let checked=0;
   for(const fast of [false,true])for(const method of TUNE_METHODS)for(const type of ['request','response']){
-   const spec={low:100,high:22000,fft:4096,cp:3,mode:6,fec:3};
-   const params=method==='TUNE_PREPARE'?{spec,count:8,direction:'download',id:0xffffffff}:method==='TUNE_DOWN'?{id:0}:{};
-   const data=method==='TUNE_BEGIN'?{maxFrequency:22000}:method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:7}:method==='CLOSE'?{closing:true}:{closed:true};
+   const spec={low:100,high:22000,fft:4096,cp:3,mode:8,fec:3};
+   const params=method==='TUNE_PREPARE'?{spec,count:8,direction:'download',id:0xffffffff}:['TUNE_DOWN','TUNE_RESULT'].includes(method)?{id:0}:{};
+   const data=method==='TUNE_BEGIN'?{maxFrequency:22000}:method==='TUNE_PREPARE'?{ready:true}:['TUNE_DOWN','TUNE_RESULT'].includes(method)?{sent:true,received:7}:method==='CLOSE'?{closing:true}:{closed:true};
    const m={v:9,sid,rid:0xffffffff,method,type,compact:true,fast,...(type==='request'?{params}:{ok:true,data})};
    const bytes=tunePacket(m),decoded=demodulatePacket(modulateFrame(bytes,p),0,p)?.rpc;
    if(bytes.length!==64||!decoded||decoded.sid!==sid||decoded.rid!==m.rid||decoded.v!==9||decoded.fast!==fast||decoded.method!==method||decoded.type!==type)return false;
@@ -311,5 +313,42 @@ test('incremental file CRC matches whole-file CRC across empty and irregular chu
   const bytes=Uint8Array.from({length:10001},(_,i)=>i%251);let sum=0;
   for(let i=0;i<bytes.length;i+=137){sum=crc32(bytes.subarray(i,i+137),sum);sum=crc32(new Uint8Array(),sum);}
   return sum===crc32(bytes);
+ })()`),true);
+});
+
+test('full duplex ACK and rejection frames preserve 24-bit indexes and reject malformed feedback',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true);
+  for(const start of [65535,65536,MAX_PACKETS-1])for(const kind of ['ack','reject','complete']) {
+   const frame={kind,short:true,id:123,seq:start&65535,start,size:1,count:MAX_PACKETS,received:kind==='reject'?0:1,bitmap:new Uint8Array(1)};
+   const bytes=controlPacket(frame),decoded=demodulatePacket(modulateFrame(bytes,p),0,p);
+   if(!decoded||decoded.kind!==kind||decoded.start!==start||decoded.count!==MAX_PACKETS||decoded.id!==123)return false;
+  }
+  const valid={kind:'ack',short:true,id:123,seq:1,start:1,size:1,count:10,received:1,bitmap:new Uint8Array(1)};
+  for(const invalid of [{...valid,size:2},{...valid,seq:2},{...valid,bitmap:Uint8Array.of(1)},{...valid,received:0}]) {
+   if(parseControl(controlPacket(invalid)))return false;
+  }
+  const m={v:12,type:'request',method:'TUNE_BEGIN',sid:'0123456789abcdef',rid:1,compact:true,fast:true,params:{duplex:'full'}};
+  if(parseTunePacket(tunePacket(m)).params.duplex!=='full')return false;
+  const reply={...m,type:'response',ok:true,data:{maxFrequency:22000,duplex:'full'}};
+  return parseTunePacket(tunePacket(reply)).data.duplex==='full';
+ })()`),true);
+});
+
+for(const axisBits of [5,6])test((2**(2*axisBits))+'-QAM has Gray-coded axes, unit energy and correct soft decisions',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const axisBits=${axisBits},order=2**axisBits,levels=QAM_LEVELS.get(2*axisBits),soft=new Float32Array(axisBits);
+  if(levels.length!==order||new Set(levels).size!==order)return false;
+  const average=2*levels.reduce((sum,value)=>sum+value*value,0)/levels.length;
+  if(Math.abs(average-1)>1e-12)return false;
+  for(let index=0;index<order;index++) {
+   const label=index^(index>>1),bits=Uint8Array.from({length:axisBits},(_,bit)=>(label>>(axisBits-1-bit))&1);
+   if(qamAmplitude(bits,0,axisBits,levels)!==levels[label])return false;
+   if(index&&levels[label]<=levels[(index-1)^((index-1)>>1)])return false;
+   if(index){const delta=label^((index-1)^((index-1)>>1));if(delta&(delta-1))return false;}
+   qamMetrics(levels[label],levels,axisBits,1,soft,0);
+   if(soft.some((value,bit)=>(value<0)!==Boolean(bits[bit])))return false;
+  }
+  return true;
  })()`),true);
 });

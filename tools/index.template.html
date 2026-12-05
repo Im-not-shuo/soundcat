@@ -5,12 +5,12 @@
 <link rel="icon" href="data:,">
 <title>Soundcat · 声波文件分享</title><link rel="stylesheet" href="style.css">
 <script defer src="modem.js"></script><script defer src="files.js"></script>
-<script defer src="estimates.js"></script><script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="simplex.js"></script><script defer src="app.js"></script>
+<script defer src="estimates.js"></script><script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="simplex.js"></script><script defer src="spectrum.js"></script><script defer src="awake.js"></script><script defer src="app.js"></script>
 </head>
 <body><main>
 <header><p class="eyebrow">SOUNDCAT</p><h1>用声音连接文件</h1>
 <p>服务端选择要共享的本机文件并静默监听，客户端主动请求列表、下载或上传。两台设备之间的文件与请求均通过声音传输。</p></header>
-<section><label>传输模式<select id="transmission-mode"><option value="half">半双工：自动协商与缺包补发</option><option value="simplex">单工：只发送，不应答</option></select></label></section>
+<section><label>传输模式<select id="transmission-mode"><option value="half">半双工：自动协商与缺包补发</option><option value="full">全双工：同时收发与逐包 ACK</option><option value="simplex">单工：只发送，不应答</option></select></label></section>
 <section id="half-role" class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
 <p class="hint">联络参数固定：2–10 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
 <output id="warning" role="alert"></output>
@@ -46,22 +46,41 @@
 <button id="simplex-stop" disabled>停止单工任务</button></section>
 <section id="parameters-panel"><details id="data-settings"><summary>正式传输参数</summary>
 <label id="direction-label">参数方向<select id="transfer-direction"><option value="download">下载：服务端 → 客户端（含文件列表）</option><option value="upload">上传：客户端 → 服务端</option></select></label>
-<p id="direction-hint" class="hint">两个方向可使用不同的频率、调制、纠错、FFT、循环前缀和查询窗口。切换方向可查看或修改对应参数。</p><div class="settings">
+<p id="direction-hint" class="hint">两个方向可使用不同的频率、调制、纠错、FFT、循环前缀。半双工可设置查询窗口，全双工逐包确认。切换方向可查看或修改对应参数。</p><div class="settings">
 <label>频率下限（Hz）<input id="frequency-low" type="number" min="100" max="21999" step="1" value="2000" required></label>
 <label>频率上限（Hz）<input id="frequency-high" type="number" min="101" max="22000" step="1" value="8000" required></label>
 <label>FFT 点数<select id="fft"><option>512</option><option selected>1024</option><option>2048</option><option>4096</option></select></label>
 <label>循环前缀<select id="cp"><option value="0">1/8</option><option value="1">1/4</option><option value="2">3/8</option><option value="3" selected>1/2</option></select></label>
-<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option></select></label>
+<label>调制方式<select id="mode"><option value="0">BPSK</option><option value="1">DBPSK</option><option value="2" selected>QPSK</option><option value="3">DQPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
-<label>查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked>自动扩大窗口并调整补发参数</label>
-<p class="hint">吞吐量优先：默认和自动协商均使用最大 16 块窗口（最多 256 包）。缺包或查询超时不会缩窗，只补发缺失包；手动选小窗口后，开启自动适应可逐步扩大。</p>
-<p class="hint">16-QAM、64-QAM 和 256-QAM 随阶数提高更依赖信号质量。半双工可先自动协商；开启自动适应后，补发会逐级降低调制阶数。</p>
-<output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
+<label id="window-label">查询窗口（块）<select id="window"><option>1</option><option>2</option><option>4</option><option>8</option><option selected>16</option></select></label>
+</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口并调整补发参数</span></label>
+<p id="window-hint" class="hint">吞吐量优先：默认和自动协商均使用最大 16 块窗口（最多 256 包）。缺包或查询超时不会缩窗，只补发缺失包；手动选小窗口后，开启自动适应可逐步扩大。</p>
+<p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，4096-QAM 补发会依次降为 1024-QAM、256-QAM、64-QAM、16-QAM、QPSK、BPSK。</p>
+<output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
+<div id="highpass-settings"><div class="row">
+<label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="auto">自动：协商时测量环境噪声</option><option value="manual">手动设置截止频率</option></select></label>
+<label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
+</div><p id="highpass-status" class="hint">高通已关闭</p>
+<p class="hint">任一端选择自动后，自动协商会先约定静默时段：两端各测约 1.2 秒原始噪声，再用双向试包验证。截止频率最多为当前最低接收频率的 1/4；关闭和手动模式保持本机选择。请在监听前设置。单工不进行噪声协商。</p></div>
+<p id="awake-status" class="hint" aria-live="polite">监听或传输期间自动请求保持屏幕常亮。</p>
+<p class="hint">手机上请保持页面在前台，不要手动锁屏。常亮无法保证锁屏或后台继续传输；不支持时请延长系统自动锁屏时间。</p>
+<p id="audio-interrupted" class="hint" role="status" hidden>音频被系统暂停，请恢复音频后检查传输状态。单工缺失的数据需手动补发。</p>
+<button id="resume-connection" hidden>恢复音频 / 重试常亮</button>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
 <output id="time-estimate" hidden></output>
+<div class="spectrum-grid">
+<figure class="spectrum-plot"><figcaption>输入频谱 · 麦克风原始信号</figcaption>
+<canvas id="input-spectrum" width="720" height="360" role="img" aria-label="麦克风实时频谱，横轴为频率，纵轴为 dBFS">麦克风实时频谱</canvas>
+<p id="input-spectrum-status" class="hint">输入未开启</p></figure>
+<figure class="spectrum-plot"><figcaption>输出频谱 · 本机播放</figcaption>
+<canvas id="output-spectrum" width="720" height="360" role="img" aria-label="本机播放实时频谱，横轴为频率，纵轴为 dBFS">本机播放实时频谱</canvas>
+<p id="output-spectrum-status" class="hint">输出未开启</p></figure>
+</div>
+<p class="hint">开始监听或播放后自动刷新。输入青线为原始信号，开启高通时紫线为滤波后的解调输入；输出显示应用调整音量后的播放信号。dBFS 为数字信号电平，不代表实际声压。单工发送仅开启输出频谱。</p>
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
+<p id="full-status-hint" class="hint" hidden>两端均选择全双工，并使用双向互不干扰的硬件。协商测试同时收发；列表、上传和下载边发数据边收逐包 ACK，超时仅补发未确认包。全双工不使用查询窗口；可随时取消。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
 <button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
 <footer>已解除 8 MiB 限制；文件需小于 4 GiB，实际可传大小取决于浏览器内存。接收完成后请及时保存并移除不再需要的文件。麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>

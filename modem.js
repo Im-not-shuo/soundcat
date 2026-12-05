@@ -4,8 +4,8 @@ const RATE = 48000;
 const BAND_LIMITS = [4000, 8000, 12000, 20000];
 const FFT_SIZES = [512, 1024, 2048, 4096];
 const PREFIX_RATIOS = [1 / 8, 1 / 4, 3 / 8, 1 / 2];
-const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam'];
-const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8];
+const MODES = ['bpsk', 'dbpsk', 'qpsk', 'dqpsk', '16-qam', '64-qam', '256-qam', '1024-qam', '4096-qam'];
+const BITS_PER_CARRIER = [1, 1, 2, 2, 4, 6, 8, 10, 12];
 const FEC_LABELS = ['1/2', '2/3', '3/4', '5/6'];
 const PUNCTURE = [
   [1, 1], [1, 1, 1, 0], [1, 1, 1, 0, 0, 1], [1, 1, 1, 0, 0, 1, 1, 0, 0, 1]
@@ -34,7 +34,7 @@ const CONFIG_BITS = 24;
 const CONFIG_SAMPLES = 2 * 1536;
 const MESSAGE_MAGIC = 0x33524353; // SCR3
 const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
-const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN'];
+const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
 const CUSTOM_MAGIC = 0x34544353; // SCT4: 24-bit packet index/count
@@ -42,6 +42,8 @@ const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
 const REPORT_FRAME = 2;
 const COMPLETE_FRAME = 3;
+const ACK_FRAME = 4;
+const REJECT_FRAME = 5;
 const SHORT_CONFIG_SIGNATURE = 0xa800;
 const SHORT_PACKET = 64;
 const RPC_PACKET = 192;
@@ -313,7 +315,7 @@ function trainingSymbol(geometry, differential) {
 
 // Square QAM: reflected Gray labels on each axis, unit average complex energy.
 // The array is indexed by the transmitted axis bit label, not amplitude order.
-const QAM_LEVELS = new Map([4,6,8].map(bits=>{
+const QAM_LEVELS = new Map(BITS_PER_CARRIER.filter(bits=>bits>=4).map(bits=>{
   const order=1<<(bits/2),normalization=Math.sqrt(2*(order*order-1)/3);
   const levels=new Float64Array(order);
   for(let index=0;index<order;index++)levels[index^(index>>1)]=(2*index+1-order)/normalization;
@@ -418,7 +420,8 @@ function controlPacket(frame) {
   }
   const fields = view(body);
   fields.setUint8(0, frame.kind === 'poll' ? POLL_FRAME :
-    frame.kind === 'complete' ? COMPLETE_FRAME : REPORT_FRAME);
+    frame.kind === 'complete' ? COMPLETE_FRAME : frame.kind === 'ack' ? ACK_FRAME :
+    frame.kind === 'reject' ? REJECT_FRAME : REPORT_FRAME);
   fields.setUint8(1, frame.short ? 3 : CONTROL_VERSION);
   fields.setUint16(2, frame.seq, true);
   if(frame.short) {
@@ -446,7 +449,7 @@ function parseControl(packet) {
   const start = fields.getUint16(4, true)+(extended?body[6]*65536:0);
   const size = fields.getUint16(extended?7:6, true);
   const count = fields.getUint16(extended?9:8, true)+(extended?body[11]*65536:0);
-  if (![POLL_FRAME, REPORT_FRAME, COMPLETE_FRAME].includes(kind)) return null;
+  if (![POLL_FRAME, REPORT_FRAME, COMPLETE_FRAME, ACK_FRAME, REJECT_FRAME].includes(kind)) return null;
   if (!(extended||fields.getUint8(1)===(short?2:CONTROL_VERSION)) || !size ||
       size > (body.length - CONTROL_HEAD) * 8 || !count || count > MAX_PACKETS ||
       start + size > count || view(packet).getUint16(8, true) !== seq ||
@@ -455,8 +458,10 @@ function parseControl(packet) {
   if (received > size) return null;
   const bitmap = body.slice(CONTROL_HEAD, CONTROL_HEAD + Math.ceil(size / 8));
   if (kind === COMPLETE_FRAME && bitmap.some(byte => byte !== 0)) return null;
+  if ([ACK_FRAME,REJECT_FRAME].includes(kind) && (!short || size!==1 || bitmap.some(byte=>byte!==0) ||
+    seq!==(start&65535) || received!==(kind===ACK_FRAME?1:0))) return null;
   return {control: true, kind: kind === POLL_FRAME ? 'poll' :
-    kind === COMPLETE_FRAME ? 'complete' : 'report', seq, start, size, count, received, bitmap,
+    kind === COMPLETE_FRAME ? 'complete' : kind === ACK_FRAME ? 'ack' : kind === REJECT_FRAME ? 'reject' : 'report', seq, start, size, count, received, bitmap,
     short, supportsShort: Boolean(packet[14] & CONTROL_CAP_SHORT)};
 }
 
@@ -1049,7 +1054,7 @@ function transferProfiles(spec, adaptive) {
   const specs = [validateSpec(spec)];
   if (adaptive) {
     if(specs[0].mode>=4) {
-      const modes=[5,4,2,0].filter(mode=>mode<specs[0].mode);
+      const modes=[7,6,5,4,2,0].filter(mode=>mode<specs[0].mode);
       for(const mode of modes)specs.push({...specs[0],cp:3,mode,fec:0});
     } else specs.push({...specs[0],fec:0},{...specs[0],cp:3,mode:specs[0].mode&1,fec:0});
   }
@@ -1064,16 +1069,22 @@ function tunePacket(message) {
   body[2]=(response?1:0)|(message.fast?2:0);
   f.setUint32(4,parseInt(message.sid.slice(0,8),16),true);f.setUint32(8,parseInt(message.sid.slice(8),16),true);
   const p=message.params||{},data=message.data||{};
+  if(method===0) {
+    const duplex=(response?data:p).duplex??'half';
+    if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
+    body[14]=duplex==='full'?1:0;
+    body[15]=(response?data:p).noise?1:0;
+  }
   if(response) {
     if(method===0){if(!Number.isInteger(data.maxFrequency)||data.maxFrequency<10000||data.maxFrequency>22000)throw new Error('频率能力无效。');f.setUint16(12,data.maxFrequency,true);}
-    if(method===2){if(!Number.isInteger(data.received)||data.received<0||data.received>8)throw new Error('测试结果无效。');body[12]=data.received;}
+    if(method===2||method===7){if(!Number.isInteger(data.received)||data.received<0||data.received>8)throw new Error('测试结果无效。');body[12]=data.received;}
   } else if(method===1) {
     const spec=validateSpec(p.spec),direction=['both','upload','download'].indexOf(p.direction??'both');
     if(![2,3,8].includes(p.count)||direction<0)throw new Error('测试包参数无效。');
     f.setUint16(12,spec.low,true);f.setUint16(14,spec.high,true);body[16]=FFT_SIZES.indexOf(spec.fft);
     body[17]=spec.cp;body[18]=spec.mode;body[19]=spec.fec;body[20]=p.count;body[21]=direction;
     if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(22,p.id,true);
-  } else if(method===2) {
+  } else if(method===2||method===7) {
     if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(12,p.id,true);
   }
   return buildPacket(TUNE_MAGIC,message.rid,0,1,body,SHORT_PACKET);
@@ -1088,14 +1099,19 @@ function parseTunePacket(packet) {
   const m={v:b[0],type:b[2]&1?'response':'request',sid,rid:h.getUint32(4,true),method,compact:true,fast:Boolean(b[2]&2)};
   if(m.type==='response') {
     m.ok=true;m.data=method==='TUNE_BEGIN'?{maxFrequency:f.getUint16(12,true)}:
-      method==='TUNE_PREPARE'?{ready:true}:method==='TUNE_DOWN'?{sent:true,received:b[12]}:method==='CLOSE'?{closing:true}:{closed:true};
+      method==='TUNE_PREPARE'?{ready:true}:['TUNE_DOWN','TUNE_RESULT'].includes(method)?{sent:true,received:b[12]}:method==='CLOSE'?{closing:true}:{closed:true};
   } else {
     m.params={};
     if(method==='TUNE_PREPARE') {
       try{m.params.spec=validateSpec({low:f.getUint16(12,true),high:f.getUint16(14,true),fft:FFT_SIZES[b[16]],cp:b[17],mode:b[18],fec:b[19]});}catch{return null;}
       if(![2,3,8].includes(b[20])||b[21]>2)return null;
       Object.assign(m.params,{count:b[20],direction:['both','upload','download'][b[21]],id:f.getUint32(22,true)});
-    } else if(method==='TUNE_DOWN')m.params.id=f.getUint32(12,true);
+    } else if(['TUNE_DOWN','TUNE_RESULT'].includes(method))m.params.id=f.getUint32(12,true);
+  }
+  if(method==='TUNE_BEGIN') {
+    if(b[14]>1||b[15]>1)return null;
+    const data=m.type==='response'?m.data:m.params;
+    if(b[14])data.duplex='full';if(b[15])data.noise=true;
   }
   return m;
 }

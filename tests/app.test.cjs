@@ -1,0 +1,90 @@
+'use strict';
+const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
+function setup({wakeLock}={}){
+ const html=fs.readFileSync(path.join(__dirname,'../tools/index.template.html'),'utf8'),elements=new Map();
+ class Element {
+  constructor(){this.value='';this.files=[];this.children=[];this.listeners={};}
+  addEventListener(name,fn){this.listeners[name]=fn;}
+  append(...items){this.children.push(...items);}prepend(item){this.children.unshift(item);}
+  replaceChildren(...items){this.children=items;}setAttribute(){}
+ }
+ for(const match of html.matchAll(/<([a-z-]+)\b([^>]*\bid="([^"]+)"[^>]*)>/g)) {
+  const [,tag,attrs,id]=match,node=new Element();
+  node.value=/\bvalue="([^"]*)"/.exec(attrs)?.[1]??'';
+  node.checked=/\bchecked\b/.test(attrs);node.hidden=/\bhidden\b/.test(attrs);
+  if(tag==='select'){
+   const body=html.slice(match.index+match[0].length).split('</select>')[0];
+   const opts=[...body.matchAll(/<option([^>]*)>([^<]*)<\/option>/g)];
+   const selected=opts.find(x=>/\bselected\b/.test(x[1]))??opts[0];
+   node.value=/\bvalue="([^"]*)"/.exec(selected[1])?.[1]??selected[2];
+  }
+  elements.set(id,node);
+ }
+ const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,Blob,URL,setTimeout,clearTimeout,setInterval,clearInterval,
+  window:{isSecureContext:true,addEventListener(){}},navigator:{wakeLock,mediaDevices:{getUserMedia(){}}},
+  document:{addEventListener(){},getElementById:id=>{assert.ok(elements.has(id),'missing DOM element '+id);return elements.get(id);},
+   createElement:()=>new Element(),querySelectorAll:()=>[]}});
+ for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','audio.js','simplex.js','spectrum.js','awake.js','app.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
+ return {elements,run:code=>vm.runInContext(code,context)};
+}
+test('mode switching keeps half/full direction settings independent and hides query controls only where unused',async()=>{
+ const {elements:e,run}=setup();await Promise.resolve();
+ const change=async(id,value)=>{e.get(id).value=value;await e.get(id).listeners.change();};
+ e.get('window').value='2';e.get('frequency-low').value='2500';
+ await change('transmission-mode','full');
+ assert.equal(e.get('window-label').hidden,true);assert.equal(e.get('window').disabled,true);
+ assert.equal(e.get('full-status-hint').hidden,false);assert.equal(e.get('half-status-hint').hidden,true);
+ assert.equal(run('options().duplex'),'full');assert.equal(run('options().window'),undefined);
+ assert.equal((await run('getNode()')).transport.fullDuplex,true);
+ e.get('frequency-low').value='3000';await change('transfer-direction','upload');e.get('frequency-low').value='3500';
+ await change('transmission-mode','half');
+ assert.equal(e.get('window-label').hidden,false);assert.equal(e.get('window').disabled,false);
+ await change('transfer-direction','download');
+ assert.equal(Number(e.get('frequency-low').value),2500);assert.equal(Number(e.get('window').value),2);
+ await change('transmission-mode','full');assert.equal(Number(e.get('frequency-low').value),3000);
+ await change('transfer-direction','upload');assert.equal(Number(e.get('frequency-low').value),3500);
+ assert.equal(run("transferOptions('put').duplex"),'full');
+ await change('transmission-mode','simplex');assert.equal(e.get('simplex-panel').hidden,false);
+ assert.equal(e.get('adaptive').disabled,true);assert.equal(e.get('window-label').hidden,true);
+ await change('transmission-mode','half');assert.equal(e.get('simplex-panel').hidden,true);
+ assert.equal(e.get('adaptive').disabled,false);
+});
+
+test('screen stays awake through preparation and idle listening, then releases for both duplex and simplex',async()=>{
+ const locks=[],wakeLock={async request(){const lock={released:false,addEventListener(){},async release(){this.released=true;}};locks.push(lock);return lock;}};
+ const {elements:e,run}=setup({wakeLock});
+ run('busy=true;renderControls()');await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(locks.length,1);assert.match(e.get('awake-status').textContent,/已开启/);
+ await run('getNode()');run('node.running=true;busy=false;renderControls()');
+ assert.equal(locks[0].released,false,'server waiting for requests still needs an awake screen');
+ run('node.running=false;renderControls()');assert.equal(locks[0].released,true);
+ run('getSimplex();simplex.active={};simplex.running=true;renderControls()');await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(locks.length,2);assert.equal(locks[1].released,false);
+ run('simplex.active=null;simplex.running=false;renderControls()');assert.equal(locks[1].released,true);
+ assert.equal(e.get('resume-connection').hidden,true);
+});
+
+test('audio recovery button resumes an interrupted context without replacing the active session',async()=>{
+ const {elements:e,run}=setup();const n=await run('getNode()');let resumed=0;
+ n.running=true;n.active={};const session=n.active;
+ n.transport.context={state:'interrupted',async resume(){resumed++;this.state='running';}};
+ run('renderControls()');assert.equal(e.get('audio-interrupted').hidden,false);assert.equal(e.get('resume-connection').hidden,false);
+ e.get('resume-connection').listeners.click();await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(resumed,1);assert.equal(n.active,session);assert.equal(e.get('audio-interrupted').hidden,true);
+ n.transport.context=null;n.active=null;n.running=false;run('renderControls()');
+});
+test('receiver filter controls persist automatic calibration and do not affect simplex playback permissions',async()=>{
+ const {elements:e,run}=setup();await Promise.resolve();
+ e.get('highpass-mode').value='manual';e.get('highpass-frequency').value='450';await e.get('highpass-mode').listeners.change();
+ assert.equal(e.get('highpass-frequency-label').hidden,false);
+ const node=await run('getNode()');assert.equal(node.transport.highpass.frequency,450);
+ e.get('highpass-mode').value='auto';await e.get('highpass-mode').listeners.change();
+ assert.equal(node.transport.highpass.mode,'auto');assert.equal(e.get('highpass-frequency-label').hidden,true);
+ run('filterChanged({active:true,mode:"auto",cutoff:120,noiseProfile:{cutoff:120,peakHz:60,peakDb:-30,referenceDb:-90}})');
+ await node.stop();run('node=null');assert.equal((await run('getNode()')).transport.noiseProfile.cutoff,120);
+ node.running=true;run('node.running=true;renderControls()');assert.equal(e.get('highpass-mode').disabled,true);
+ run('node.running=false');e.get('transmission-mode').value='simplex';await e.get('transmission-mode').listeners.change();
+ assert.equal(e.get('highpass-settings').hidden,true);
+ e.get('simplex-role').value='receive';await e.get('simplex-role').listeners.change();assert.equal(e.get('highpass-settings').hidden,false);
+ assert.equal(e.get('highpass-mode').disabled,false);
+});

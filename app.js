@@ -1,11 +1,46 @@
 'use strict';
 const $=id=>document.getElementById(id);
+const spectrumDisplay=new SpectrumDisplay($('input-spectrum'),$('output-spectrum'),$('input-spectrum-status'),$('output-spectrum-status'));
 const sharedFiles=new FileSelection(),receivedURLs=new Map();
 let node=null,simplex=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
 let transmissionMode='half',simplexSettings=null;
-let settingsDirection='download';const directionSettings={};
+let settingsDirection='download',directionSettings={};
+const duplexSettings={half:directionSettings,full:{}};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
+let receiverNoiseProfile=null;
 let estimateTimer=null;
+let pageLeaving=false;
+const screenAwake=new ScreenAwake({onChange:showAwake});
+function showAwake(state){
+  $('awake-status').textContent=({idle:'监听或传输期间自动请求保持屏幕常亮。',requesting:'正在请求屏幕常亮…',
+    held:'屏幕常亮已开启，请保持页面在前台。',hidden:'页面已进入后台，常亮已释放；请返回页面继续。',
+    unsupported:'当前浏览器或访问方式不支持常亮，请在手机设置中延长自动锁屏时间。',
+    unavailable:'系统未允许保持常亮或已释放常亮，请重试或在手机设置中延长自动锁屏时间。'})[state];
+  showAudioState();
+}
+function audioTransports(){return [node?.transport,simplex?.transport].filter(t=>t?.context);}
+function showAudioState(){
+  const interrupted=audioTransports().some(t=>t.context.state!=='running'&&t.context.state!=='closed');
+  $('audio-interrupted').hidden=!interrupted;
+  $('resume-connection').hidden=!screenAwake.active||(!interrupted&&!['unavailable','unsupported'].includes(screenAwake.state));
+}
+function recoverActivity(){
+  if(pageLeaving||document.visibilityState==='hidden')return;
+  screenAwake.request();
+  // Invoke resume directly in the click handler when user activation is needed.
+  for(const transport of audioTransports())transport.resume().then(running=>{
+    showAudioState();
+    if(!running&&transport.context)log('音频尚未恢复，请点击“恢复音频 / 重试常亮”。');
+  }).catch(()=>{showAudioState();log('浏览器未恢复音频，请再次点击恢复；若麦克风已断开，请重新开启监听。');});
+}
+function filterOptions(){return validateHighpass({mode:$('highpass-mode').value,frequency:Number($('highpass-frequency').value)});}
+function showFilter(state) {
+  const label=state.mode==='off'?'高通已关闭':(state.mode==='auto'?'自动高通':'手动高通')+' · '+
+    (state.cutoff?state.cutoff+' Hz':'旁路')+(state.active?'':'（未监听）');
+  $('highpass-status').textContent=label+(state.limited?' · 为保护当前 '+state.low+' Hz 起始频带，已降低截止频率':'')+
+    (state.mode==='auto'?(state.noiseProfile?' · 静默测量：低频峰值 '+state.noiseProfile.peakHz+' Hz / '+state.noiseProfile.peakDb+' dBFS':' · 尚未测量噪声，自动协商时将先静默测量'):'');
+}
+function filterChanged(state){if(state.active)receiverNoiseProfile=state.noiseProfile;showFilter(state);}
 function showEstimate(value){
   clearInterval(estimateTimer);estimateTimer=null;
   const output=$('time-estimate');output.hidden=!value;
@@ -21,20 +56,22 @@ function log(message){
 function sizeLabel(size){return size<1024?size+' B':size<1024*1024?(size/1024).toFixed(1)+' KiB':(size/1024/1024).toFixed(2)+' MiB';}
 function options(){return validateTransferOptions({spec:{low:Number($('frequency-low').value),high:Number($('frequency-high').value),
   fft:Number($('fft').value),cp:Number($('cp').value),mode:Number($('mode').value),fec:Number($('fec').value)},
-  window:Number($('window').value),adaptive:$('adaptive').checked});}
-function summary(){try{const p=customProfile(options().spec);$('profile-summary').textContent='单包约 '+(p.frame/RATE).toFixed(2)+' 秒 · 满包约 '+(PAYLOAD*8*RATE/p.frame/1000).toFixed(2)+' kbps（不含查询、补发）';}catch(error){$('profile-summary').textContent=error.message;}}
+  duplex:transmissionMode==='full'?'full':'half',window:Number($('window').value),adaptive:$('adaptive').checked});}
+function summary(){try{const p=customProfile(options().spec);$('profile-summary').textContent='单包约 '+(p.frame/RATE).toFixed(2)+' 秒 · 满包约 '+(PAYLOAD*8*RATE/p.frame/1000).toFixed(2)+(transmissionMode==='full'?' kbps（不含 ACK 限速、补发）':' kbps（不含查询、补发）');}catch(error){$('profile-summary').textContent=error.message;}}
 function showSettings(settings){
   $('frequency-low').value=settings.spec.low;$('frequency-high').value=settings.spec.high;
   for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
-  $('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
+  if(settings.window!==undefined)$('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
 }
 function transferOptions(op){
   directionSettings[settingsDirection]=options();
-  return directionSettings[op==='put'?'upload':'download'];
+  const settings=directionSettings[op==='put'?'upload':'download'];
+  return {...settings,window:settings.window??16,duplex:transmissionMode==='full'?'full':'half'};
 }
 function renderControls(){
   const oneWay=$('transmission-mode').value==='simplex',server=$('role').value==='server';
   const active=busy||Boolean(node?.active)||Boolean(simplex?.active),listening=Boolean(node?.running||simplex?.running);
+  screenAwake.setActive(!pageLeaving&&(active||listening));showAudioState();
   $('server-panel').hidden=oneWay||!server;$('client-panel').hidden=oneWay||server;$('role').disabled=active||listening;
   $('half-role').hidden=oneWay;$('simplex-panel').hidden=!oneWay;$('parameters-panel').hidden=!oneWay&&server;
   $('transmission-mode').disabled=active||listening;$('simplex-role').disabled=active||listening;
@@ -44,8 +81,19 @@ function renderControls(){
   $('simplex-stop').disabled=!simplex?.active;
   $('direction-label').hidden=oneWay;$('direction-hint').hidden=oneWay;$('simplex-settings-hint').hidden=!oneWay;$('half-status-hint').hidden=oneWay;
   for(const id of controls)$(id).disabled=active;
-  if(oneWay){$('window').disabled=true;$('adaptive').disabled=true;}
+  $('window-label').hidden=oneWay||transmissionMode==='full';
+  $('window-hint').hidden=oneWay||transmissionMode==='full';
+  $('full-status-hint').hidden=transmissionMode!=='full';
+  $('half-status-hint').hidden=transmissionMode!=='half';
+  $('adaptive-text').textContent=transmissionMode==='full'?'自动调整补发参数':'自动扩大窗口并调整补发参数';
+  if(oneWay||transmissionMode==='full')$('window').disabled=true;
+  if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
+  const playbackOnly=oneWay&&$('simplex-role').value==='send';
+  $('highpass-mode').disabled=active||listening||playbackOnly;
+  $('highpass-frequency-label').hidden=$('highpass-mode').value!=='manual';
+  $('highpass-frequency').disabled=active||listening||playbackOnly||$('highpass-mode').value!=='manual';
+  $('highpass-settings').hidden=playbackOnly;
   $('share-files').disabled=active;$('clear-shared').disabled=active||!sharedFiles.selected.size;
   for(const button of document.querySelectorAll('[data-remove-shared]'))button.disabled=active;
   $('start-server').disabled=listening||busy;$('stop-server').disabled=!listening;
@@ -60,15 +108,16 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
   $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'');renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);node?.stop().catch(()=>{});}});
-  node=new SoundNode({role:$('role').value,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
+  const transport=new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{});}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onState:showAudioState,highpass:filterOptions(),noiseProfile:receiverNoiseProfile,onFilter:filterChanged,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
-  simplex.transport.gain=Number($('gain').value);return simplex;
+  simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
+  simplex.transport.setNoiseProfile(receiverNoiseProfile);return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
@@ -134,17 +183,18 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
       const measured=result[direction],settings=measured.options;
       return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
         ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
-        ' · '+settings.window+' 块/窗口 · 复核 '+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
-    }).join('；')+'（非保证速率）。';
+        (transmissionMode==='full'?' · 逐包 ACK · 复核 ':' · '+settings.window+' 块/窗口 · 复核 ')+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
+    }).join('；')+'（非保证速率）。'+(result.noise?' 静默测量建议：本机 '+result.noise.local.cutoff+' Hz，对端 '+result.noise.remote.cutoff+' Hz；仅自动模式应用，实际值按接收频带限制。':'');
   }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
 $('transmission-mode').addEventListener('change',()=>action(async()=>{
-  try{if(transmissionMode==='half')directionSettings[settingsDirection]=options();else simplexSettings=options();}
+  try{if(transmissionMode!=='simplex')directionSettings[settingsDirection]=options();else simplexSettings=options();}
   catch(error){$('transmission-mode').value=transmissionMode;throw error;}
   if(node){await node.stop(true);node=null;}if(simplex)await simplex.stop();
   transmissionMode=$('transmission-mode').value;
+  if(transmissionMode!=='simplex')directionSettings=duplexSettings[transmissionMode];
   showSettings(transmissionMode==='simplex'?simplexSettings:directionSettings[settingsDirection]);
   if(transmissionMode==='simplex')$('data-settings').open=true;
 }));
@@ -163,7 +213,19 @@ $('transfer-direction').addEventListener('change',()=>action(async()=>{
   settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
 }));
 for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
-window.addEventListener('pagehide',()=>{showEstimate(null);node?.stop();simplex?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
+for(const id of ['highpass-mode','highpass-frequency'])$(id).addEventListener('change',()=>action(async()=>{
+  const settings=filterOptions();
+  if(node)node.transport.setHighpass(settings);
+  if(simplex)simplex.transport.setHighpass(settings);
+  if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings,noiseProfile:receiverNoiseProfile}).filterState());
+  $('negotiation-result').textContent='接收滤波已修改，请重新自动协商验证效果。';
+}));
+window.addEventListener('resize',()=>spectrumDisplay.draw());
+$('resume-connection').addEventListener('click',recoverActivity);
+document.addEventListener('visibilitychange',()=>{screenAwake.visibilityChanged();if(screenAwake.active)recoverActivity();});
+window.addEventListener('pageshow',()=>{pageLeaving=false;renderControls();});
+window.addEventListener('pagehide',()=>{pageLeaving=true;screenAwake.setActive(false);spectrumDisplay.setSource(null);showEstimate(null);node?.stop();simplex?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
 directionSettings.upload=options();directionSettings.download=options();simplexSettings=options();
+for(const direction of ['upload','download'])duplexSettings.full[direction]=validateTransferOptions({...options(),duplex:'full'});
 summary();renderControls();renderShared();renderReceived();
