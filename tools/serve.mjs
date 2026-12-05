@@ -9,7 +9,7 @@ if(args.includes('--help')){console.log('node tools/serve.mjs [--host 127.0.0.1]
 const secure=args.includes('--https'),host=value('--host','127.0.0.1'),port=Number(value('--port','8765'));
 if(!Number.isInteger(port)||port<1||port>65535)throw new Error('端口无效。');
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
-const allowed=new Set(['index.html','style.css','modem.js','files.js','tuning.js','protocol.js','audio.js','simplex.js','app.js']);
+const allowed=new Set(['index.html','style.css','modem.js','files.js','estimates.js','tuning.js','protocol.js','audio.js','simplex.js','app.js']);
 const types={'.html':'text/html; charset=utf-8','.css':'text/css; charset=utf-8','.js':'text/javascript; charset=utf-8'};
 const handler=async(req,res)=>{
   let name;try{name=decodeURIComponent(new URL(req.url,'http://localhost').pathname).slice(1)||'index.html';}catch{res.writeHead(400);res.end();return;}

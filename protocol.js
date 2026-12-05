@@ -46,12 +46,16 @@ class ReliableTransfer {
   report() {
     const known = Array.from(this.status).filter(s=>s===1).length;
     this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent});
+    this.node.estimate(known===this.status.length?{kind:'transfer',state:'数据已确认，等待会话结束'}:
+      this.session.estimate.sample(this.sent,{confirmed:known,
+      pending:Array.from(this.status).filter(s=>s===2).length,frame:this.frame,window:this.window}));
   }
   async send(indexes, retry=false) {
     const s=this.session; aborted(s.abort.signal);
     const profiles=transferProfiles(s.options.spec,s.options.adaptive);
     const retryStage=retry ? 1+Math.max(0,...indexes.map(i=>this.retries[i])) : 0;
     const profile=profiles[Math.min(profiles.length-1,retryStage)];
+    this.frame=profile.frame/RATE;
     await this.node.transport.sendData(s.record,s.info,indexes,profile,s.abort.signal,()=> {
       if (retry) this.resent++; else this.sent++;
       this.report(); this.node.touch(s);
@@ -88,6 +92,7 @@ class ReliableTransfer {
     return clean;
   }
   async run() {
+    this.node.beginEstimate(this.session);
     let offset=0;
     while (offset<this.status.length && !this.complete) {
       const size=Math.min(this.window*PACKETS_PER_CHUNK,this.status.length-offset);
@@ -105,13 +110,18 @@ class ReliableTransfer {
   }
 }
 class SoundNode {
-  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000}) {
-    Object.assign(this,{role,transport,files,onStatus,onProgress,onReceived,rpcTimeout,retryDelay});
+  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000}) {
+    Object.assign(this,{role,transport,files,onStatus,onProgress,onEstimate,onReceived,rpcTimeout,retryDelay});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
   }
   status(text) { this.onStatus(text); }
   progress(value) { this.onProgress(value); }
+  estimate(value) { this.estimateValue=value;this.onEstimate(value); }
+  beginEstimate(s) {
+    if(!s.estimate)s.estimate=new TransferEstimate(s.info.count,s.options.spec,s.options.window);
+    this.estimate(s.estimate.sample(0,{confirmed:0}));
+  }
   profiles(session=null) {
     const profiles=[CONTACT_RPC,CONTACT_SHORT];
     if (session) profiles.push(...transferProfiles(session.options.spec,session.options.adaptive));
@@ -140,6 +150,7 @@ class SoundNode {
   }
   async emit(message,signal) { await this.transport.sendMessage(message,CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
+    const priorEstimate=this.estimateValue;
     const rid=randomId(), key=session.sid+':'+rid;
     const message={v:PROTOCOL_VERSION,type:'request',sid:session.sid,rid,method,params};
     for (let attempt=0; attempt<attempts; attempt++) {
@@ -156,6 +167,7 @@ class SoundNode {
         const result=await promise;
         if (result) {
           if (!result.ok) throw new Error(result.error || '服务端拒绝了请求。');
+          if(attempt&&this.active===session)this.estimate(priorEstimate);
           return result.data;
         }
       } finally { clearTimeout(pending.timer); if(this.pending.get(key)===pending)this.pending.delete(key); }
@@ -163,6 +175,7 @@ class SoundNode {
         this.status('等待服务端确认，将持续重试；可取消当前传输。');
         await waitMs(this.retryDelay,session.abort.signal);
       }
+      if(this.active===session)this.estimate({kind:session.op==='tune'?'probe':'transfer',state:'等待应答，正在重试，暂无法估算'});
     }
     throw new Error('服务端未应答，请确认其已开启监听，并调整设备距离或音量后重试。');
   }
@@ -192,7 +205,10 @@ class SoundNode {
       const result=s.assembler.accept(packet);
       if(!result)return;
       this.progress({phase:'接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
+      if(!s.estimate)this.beginEstimate(s);
+      this.estimate(s.estimate.sample(result.received));
       if(result.content) {
+        this.estimate({kind:'transfer',state:'数据已收齐，正在校验并等待完成确认'});
         if(result.name!==s.info.name || result.content.length!==s.info.size) throw new Error('文件与协商的信息不一致。');
         s.status='saving';
         s.save=this.finishReceive(s,result).catch(error=>this.fail(s,error));
@@ -207,7 +223,7 @@ class SoundNode {
     s.status='complete'; if (s.abort.signal.aborted || this.active!==s) return;
     this.status(this.role==='server' ? '文件已校验，请保存到本机：'+s.result.received : '文件校验成功，正在确认完成。');
   }
-  fail(s,error) { s.error=error.message; s.status='failed'; this.status(error.message); }
+  fail(s,error) { s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
   async answerPoll(poll,s) {
     if(s.answering || poll.start+poll.size>s.info.count || poll.size>256)return;
     s.answering=true;
@@ -237,6 +253,7 @@ class SoundNode {
         }
       } finally {clearTimeout(w.timer);if(this.pollWait===w)this.pollWait=null;}
       session.feedbackDelayed=true;
+      session.estimate?.pause();this.estimate({kind:'transfer',state:'等待对端应答，暂无法估算'});
       if(!attempt)this.status('等待'+(this.role==='server'?'客户端':'服务端')+'回应，将持续重试当前窗口查询；可取消当前传输。');
       await waitMs(this.retryDelay,session.abort.signal);
     }
@@ -312,6 +329,7 @@ class SoundNode {
       if(m.method==='TUNE_PREPARE') {
         if(s.probe?.sending)throw new Error('上一组测试尚未结束。');
         const probe=createProbe(m.params);this.transport.assertSpec?.(probe.spec);
+        this.estimate({kind:'probe',seconds:probeSeconds(probe.spec,probe.count,probe.direction),note:'仅当前测试组；后续候选由客户端决定'});
         s.probe=probe;s.options={spec:probe.spec,window:4,adaptive:false};this.profiles(s);
         return {data:{ready:true}};
       }
@@ -323,7 +341,7 @@ class SoundNode {
           probe.task=(probe.direction==='upload'?Promise.resolve():this.transport.sendData(probe.record,probe,probe.indexes,customProfile(probe.spec),s.abort.signal,()=>{}))
             .finally(()=>{probe.sending=false;});
         }
-        await probe.task;return {data:{sent:true,received:probe.seen.size}};
+        await probe.task;this.estimate({kind:'probe',state:'本组播放结束，等待客户端下一步'});return {data:{sent:true,received:probe.seen.size}};
       }
       throw new Error('不支持的协商请求。');
     }
@@ -331,6 +349,7 @@ class SoundNode {
       if(s.op==='tune')throw new Error('参数协商不能启动文件传输。');
       if(s.status==='preparing')await s.preparing;
       s.started=true;
+      this.beginEstimate(s);
       this.touch(s);
       return {data:{started:true},after:()=>{
         if(s.direction==='send' && !s.task && !s.abort.signal.aborted) {
@@ -356,11 +375,12 @@ class SoundNode {
     clearTimeout(this.lease); this.lease=0;
     if(this.closed.size>=8)this.closed.delete(this.closed.keys().next().value);
     this.closed.set(s.sid,{status:s.status,result:s.direction==='receive'&&this.role==='server'?s.result:null,closed:true});
-    this.active=null; this.profiles(); this.status(text);
+    this.active=null; this.estimate(null);this.profiles(); this.status(text);
   }
   async transact(op,options,fileOrPath=null) {
     if(this.role!=='client' || this.active)throw new Error('当前不能发起新请求。');
     const s=this.newSession(sessionId(),validateTransferOptions(options));this.active=s; s.op=op;
+    this.estimate({kind:'transfer',state:'正在联络，等待文件信息'});
     try {
       await this.start(); let file;
       this.transport.assertSpec?.(s.options.spec);
@@ -375,10 +395,12 @@ class SoundNode {
       if(JSON.stringify(validateTransferOptions(offer.options))!==JSON.stringify(s.options))throw new Error('服务端返回了不同的传输参数。');
       if(op==='put' && (s.info.name!==file.name || s.info.size!==file.size || s.info.count!==file.count))throw new Error('服务端返回的文件描述不匹配。');
       s.direction=op==='put'?'send':'receive';s.started=true;this.profiles(s);
+      this.beginEstimate(s);
       s.status='transferring';await this.call('START',{},s);
       let output;
       if(op==='put') {
         s.sender=new ReliableTransfer(this,s); const sent=await s.sender.run();
+        this.estimate({kind:'transfer',state:'数据已发送，等待完成确认'});
         if(sent.unresolved && !sent.complete)throw new Error('仍有缺包或未确认包，请重新上传。');
         for(;;) {
           const status=await this.call('STATUS',{},s,Infinity);
@@ -422,13 +444,15 @@ class SoundNode {
   async negotiate({thorough=false}={}) {
     if(this.role!=='client'||this.active)throw new Error('当前不能开始自动协商。');
     const s=this.newSession(sessionId(),{spec:CONTACT_SPEC,window:4,adaptive:false});s.op='tune';this.active=s;
+    this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
       await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
       const remote=await this.call('TUNE_BEGIN',{},s);
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
       const maximum=Math.min(remote.maxFrequency,this.transport.capabilities?.().maxFrequency??22000);
-      const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal);
+      const tuner=new AutoNegotiator((spec,count,direction)=>this.probe(spec,count,s,direction),text=>this.status(text),s.abort.signal,value=>this.estimate(value));
       const result=await tuner.run(maximum,thorough);
+      this.estimate({kind:'probe',seconds:closingSeconds(),note:'等待协商结束确认'});
       await this.call('CLOSE',{},s);this.release(s,'自动协商完成，已找到通过双向测试的传输参数。');
       return result;
     } catch(error){await this.cancel(error.message);throw error;}

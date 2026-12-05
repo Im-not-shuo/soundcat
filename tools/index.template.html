@@ -5,7 +5,7 @@
 <link rel="icon" href="data:,">
 <title>Soundcat · 声波文件分享</title><link rel="stylesheet" href="style.css">
 <script defer src="modem.js"></script><script defer src="files.js"></script>
-<script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="simplex.js"></script><script defer src="app.js"></script>
+<script defer src="estimates.js"></script><script defer src="tuning.js"></script><script defer src="protocol.js"></script><script defer src="audio.js"></script><script defer src="simplex.js"></script><script defer src="app.js"></script>
 </head>
 <body><main>
 <header><p class="eyebrow">SOUNDCAT</p><h1>用声音连接文件</h1>
@@ -59,6 +59,7 @@
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
+<output id="time-estimate" hidden></output>
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
 <button id="cancel" disabled>取消当前传输</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>

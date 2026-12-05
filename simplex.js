@@ -2,13 +2,14 @@
 // A one-way transport: neither announcements nor acknowledgements are
 // sent. Both devices select the same profile before playback starts.
 class SimplexNode {
-  constructor({transport,onStatus=()=>{},onProgress=()=>{},onFile=()=>{},onFeedback=()=>{}}) {
-    Object.assign(this,{transport,onStatus,onProgress,onFile,onFeedback});
+  constructor({transport,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onFile=()=>{},onFeedback=()=>{}}) {
+    Object.assign(this,{transport,onStatus,onProgress,onEstimate,onFile,onFeedback});
     this.assembler=new FileAssembler();this.active=null;this.running=false;
   }
   async listen(spec) {
     if(this.active)throw new Error('请先停止当前单工任务。');
     const profile=customProfile(spec),session={abort:new AbortController()};this.active=session;
+    session.spec=spec;this.onEstimate({kind:'transfer',state:'等待单工文件数据'});
     try {
       this.transport.setProfiles([profile]);
       await this.transport.start(packet=>this.receive(packet));aborted(session.abort.signal);
@@ -20,8 +21,12 @@ class SimplexNode {
     if(!this.active||!this.running||!packet||packet.control||packet.message)return;
     try {
       const result=this.assembler.accept(packet);if(!result)return;
+      const s=this.active;
+      if(s.fileId!==packet.id){s.fileId=packet.id;s.estimate=new TransferEstimate(result.total,s.spec,4,{simplex:true});}
+      this.onEstimate(s.estimate.sample(result.received));
       this.onProgress({phase:'单工接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
       if(result.content) {
+        this.onEstimate({kind:'transfer',state:'已完成接收并校验'});
         this.onFeedback('');this.onFile(result);
         this.onStatus('单工文件已完整接收并校验，请保存到本机：'+result.name);
       } else {
@@ -29,6 +34,8 @@ class SimplexNode {
         this.onFeedback('SC1-'+transferCode(packet.id)+':'+chunkRanges(chunks));
       }
     }catch(error){
+      this.onEstimate({kind:'transfer',state:'校验失败，等待重播'});
+      this.active.fileId=null;
       this.assembler.transfers.delete(packet.id);
       this.onFeedback('SC1-'+transferCode(packet.id)+':'+chunkRanges(Array.from({length:Math.ceil(packet.count/PACKETS_PER_CHUNK)},(_,i)=>i+1)));
       this.onStatus(error.message+' 请重播原文件。');
@@ -45,13 +52,15 @@ class SimplexNode {
       const record=makeFileRecord(file.name,new Uint8Array(await file.arrayBuffer()));aborted(session.abort.signal);
       const info={id:transferId(record),count:Math.ceil(record.length/PAYLOAD)};
       const indexes=packetIndexes(requestedChunks(chunks.trim(),info),info.count);let sent=0;
+      const estimate=new TransferEstimate(indexes.length,spec,4,{simplex:true});this.onEstimate(estimate.sample(0));
       await this.transport.sendData(record,info,indexes,profile,session.abort.signal,()=>{
         this.onProgress({phase:'单工发送',sent:++sent,total:indexes.length,confirmed:0,resent:0});
+        this.onEstimate(estimate.sample(sent));
       });
       aborted(session.abort.signal);this.onStatus('单工播放结束；接收是否成功，请查看接收端。');
     } finally {await this.stop();}
   }
   async stop() {
-    this.active?.abort.abort();this.active=null;this.running=false;await this.transport.stop();
+    this.active?.abort.abort();this.active=null;this.running=false;this.onEstimate(null);await this.transport.stop();
   }
 }

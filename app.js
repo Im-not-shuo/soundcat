@@ -5,6 +5,14 @@ let node=null,simplex=null,busy=false,remoteFiles=[],selectedPath=null,resultURL
 let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download';const directionSettings={};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
+let estimateTimer=null;
+function showEstimate(value){
+  clearInterval(estimateTimer);estimateTimer=null;
+  const output=$('time-estimate');output.hidden=!value;
+  if(!value){output.textContent='';return;}
+  const started=performance.now(),render=()=>{output.textContent=estimateText(value,(performance.now()-started)/1000);};
+  render();if(!value.state)estimateTimer=setInterval(render,1000);
+}
 function log(message){
   $('status').textContent=message;const item=document.createElement('li');
   item.textContent=new Date().toLocaleTimeString()+' · '+message;$('events').prepend(item);
@@ -53,12 +61,12 @@ function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
 async function getNode(){
   if(node)return node;
   const transport=new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);node?.stop().catch(()=>{});}});
-  node=new SoundNode({role:$('role').value,transport,files:sharedFiles,onStatus:log,onProgress:progress,onReceived:renderReceived});
+  node=new SoundNode({role:$('role').value,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
   if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{});}}),
-    onStatus:log,onProgress:progress,onFeedback:text=>{$('simplex-feedback').textContent=text;},
+    onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);return simplex;
 }
@@ -155,7 +163,7 @@ $('transfer-direction').addEventListener('change',()=>action(async()=>{
   settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
 }));
 for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
-window.addEventListener('pagehide',()=>{node?.stop();simplex?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
+window.addEventListener('pagehide',()=>{showEstimate(null);node?.stop();simplex?.stop();if(resultURL)URL.revokeObjectURL(resultURL);});
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
 directionSettings.upload=options();directionSettings.download=options();simplexSettings=options();
 summary();renderControls();renderShared();renderReceived();

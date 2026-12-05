@@ -2,8 +2,8 @@
 const {test:nodeTest}=require('node:test');const test=(name,fn)=>nodeTest(name,{timeout:15000},fn);const assert=require('node:assert/strict');
 const fs=require('node:fs');const path=require('node:path');const vm=require('node:vm');
 function environment(){
- const context=vm.createContext({TextEncoder,TextDecoder,AbortController,console,setTimeout,clearTimeout,Blob});
- for(const file of ['modem.js','files.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
+ const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,console,setTimeout,clearTimeout,Blob});
+ for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','simplex.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
  const api=vm.runInContext('({SoundNode,SimplexNode,ReliableTransfer,FileSelection,fileReference,customProfile,CONTACT_SPEC,CONTACT_PROFILE,CONTACT_RPC,CONTACT_SHORT,createProbe,acceptProbe,AutoNegotiator,rpcPackets,view,HEADER,modulateFrame,modulatePacket,controlPacket,demodulatePacket,MAX_FILE})',context);
  return {api,context};
 }
@@ -415,4 +415,23 @@ test('simplex file CRC failure requires replay before exposing a download and se
  assert.equal(received.length,0);assert.ok(statuses.some(s=>s.includes('校验失败')));assert.equal(b.log.length,0);
  a.deliver=deliver;await sender.send(file('corrupt.bin',Uint8Array.of(1)),options.spec);
  assert.equal(received.length,1);assert.deepEqual([...received[0].content],[1]);assert.equal(b.log.length,0);
+});
+
+test('transfer estimates cover both peers, pause through feedback loss and clear on completion',async t=>{
+ let losses=2;const {client,server}=await pair(t,{}, {dropControl:()=>losses-->0});
+ const clientEvents=[],serverEvents=[];client.onEstimate=e=>clientEvents.push(e);server.onEstimate=e=>serverEvents.push(e);
+ await client.transact('put',options,file('eta.bin',new Uint8Array(2000)));
+ for(const events of [clientEvents,serverEvents]){
+  assert.ok(events.some(e=>e?.kind==='transfer'&&Number.isFinite(e.seconds)&&e.seconds>0));
+  assert.ok(events.some(e=>e?.state?.includes('确认')));assert.equal(events.at(-1),null);
+ }
+ const paused=clientEvents.findIndex(e=>e?.state?.includes('等待对端应答'));
+ assert.ok(paused>=0);assert.ok(clientEvents.slice(paused+1).some(e=>e?.state?.includes('数据已确认')));
+});
+test('cancelled negotiation clears its estimate without reporting completion',async t=>{
+ const {client,a}=await pair(t),events=[];client.onEstimate=e=>events.push(e);
+ const original=a.sendData.bind(a);let cancel=false;
+ a.sendData=async(...args)=>{if(!cancel){cancel=true;await client.cancel();}return original(...args);};
+ await assert.rejects(client.negotiate());assert.equal(events.at(-1),null);
+ assert.ok(events.some(e=>e?.kind==='probe'&&Number.isFinite(e.seconds)));
 });

@@ -25,16 +25,25 @@ function probeScore(spec,result,direction='both') {
   return {...result,spec,quality,window,bps};
 }
 class AutoNegotiator {
-  constructor(probe,onStatus,signal) {Object.assign(this,{probe,onStatus,signal});this.results=new Map();this.tested=0;}
+  constructor(probe,onStatus,signal,onEstimate=()=>{}) {
+    Object.assign(this,{probe,onStatus,signal,onEstimate});this.results=new Map();this.tested=0;
+    this.remainingScreen=0;this.remainingChecks=0;this.slowdown=1;
+  }
   async test(spec,count=3,direction='both') {
     aborted(this.signal);
     spec=validateSpec(spec);const key=profileKey(spec);
+    if(this.thorough){if(count<8)this.remainingScreen=Math.max(0,this.remainingScreen-1);else this.remainingChecks=Math.max(0,this.remainingChecks-1);}
     const prior=this.results.get(key);
     if(count<8&&prior&&(prior.direction==='both'||prior.direction===direction))return prior;
     this.tested++;
     this.onStatus((count===8?'复核':'探测')+' #'+this.tested+'（'+(direction==='both'?'双向':direction==='upload'?'上传':'下载')+'）：'+spec.low+'–'+spec.high+' Hz · FFT '+spec.fft+
       ' · '+MODES[spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[spec.fec]+' · 前缀 '+PREFIX_RATIOS[spec.cp]);
+    const duration=probeSeconds(spec,count,direction),started=performance.now();
+    const tail=this.thorough?this.remainingScreen*probeSeconds(spec,3)+this.remainingChecks*probeSeconds(spec,8):count<8?probeSeconds(spec,8,direction):0;
+    this.onEstimate({kind:'probe',seconds:(duration+tail+closingSeconds())*this.slowdown,
+      note:this.thorough?'按剩余候选估算，随筛选结果更新':'以当前候选通过为前提，失败后重新估算'});
     const result=await this.probe(spec,count,direction);
+    this.slowdown=Math.max(1,Math.min(3,(performance.now()-started)/1000/duration));
     if(result.count!==count||![result.up,result.down].every(x=>Number.isInteger(x)&&x>=0&&x<=count))throw new Error('双向测试结果无效。');
     const scored=probeScore(spec,{...result,direction});
     if(count<8)this.results.set(key,scored);
@@ -51,6 +60,7 @@ class AutoNegotiator {
     return {upload,download,tested:this.tested,maxFrequency};
   }
   async run(maxFrequency,thorough=false) {
+    this.thorough=thorough;
     return thorough?this.runDetailed(maxFrequency):this.runQuick(maxFrequency);
   }
   async runQuick(maxFrequency) {
@@ -89,6 +99,10 @@ class AutoNegotiator {
   async runDetailed(maxFrequency) {
     const base={fft:2048,cp:3,mode:0,fec:0};
     const bands=[[500,3000],[2000,4000],[2000,8000],[2000,10000],[4000,12000],[8000,16000],[12000,20000],[16000,22000]];
+    // Later candidates depend on measured bands; budget their remaining count
+    // using the current frame duration, then revise at each search phase.
+    this.remainingScreen=bands.filter(([low,top])=>Math.min(top,maxFrequency)-low>=1000).length+8+36;
+    this.remainingChecks=8;
     const usable=[];
     for(const [low,top] of bands) {
       const high=Math.min(top,maxFrequency);if(high-low<1000)continue;
@@ -102,6 +116,7 @@ class AutoNegotiator {
       const prior=merged.at(-1);
       if(prior&&band[0]<=prior[1])prior[1]=Math.max(prior[1],band[1]);else merged.push([...band]);
     }
+    this.remainingScreen=merged.length+36;
     for(const [low,high] of merged)await this.test({...base,low,high});
     // Refine two promising frequency bands, holding the remaining dimensions
     // fixed at each step. This is a bounded search, not a claim of global optimality.
@@ -120,6 +135,7 @@ class AutoNegotiator {
         }
       }
     }
+    this.remainingScreen=0;
     const selected={},verification=new Map();
     // Keep modulation diversity: three fast 64-QAM variants must not crowd out
     // 16-QAM/QPSK when longer trials expose a marginal high-order channel.
@@ -127,6 +143,7 @@ class AutoNegotiator {
       const verified=[],modes=new Set(),finalists=this.ranked(direction).filter(candidate=>{
         if(modes.has(candidate.spec.mode))return false;modes.add(candidate.spec.mode);return true;
       }).slice(0,3);
+      this.remainingChecks=finalists.filter(candidate=>!verification.has(profileKey(candidate.spec))).length+1+(direction==='upload'?4:0);
       for(const candidate of finalists) {
         const key=profileKey(candidate.spec);
         if(!verification.has(key))verification.set(key,await this.test(candidate.spec,8));
