@@ -337,6 +337,24 @@ test('binary tuning messages preserve all fields through 64-byte waveform frames
   return checked===TUNE_METHODS.length*4;
  })()`);assert.equal(result,true);
 });
+test('binary tuning accepts short and legacy probe counts and rejects unsupported counts',()=>{
+ const a=app();assert.equal(a.run(`(()=>{
+  const message={v:14,sid:'0123456789abcdef',rid:1,method:'TUNE_PREPARE',type:'request',compact:true,fast:true,
+   params:{spec:{low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},count:1,id:123,direction:'both'}};
+  for(const count of [1,2,3,4,8]){
+   message.params.count=count;
+   if(parseTunePacket(tunePacket(message))?.params.count!==count)return false;
+  }
+  for(const count of [0,5,6,7,9,255]){
+   message.params.count=count;let rejected=false;
+   try{tunePacket(message);}catch{rejected=true;}if(!rejected)return false;
+   message.params.count=1;const packet=tunePacket(message);packet[HEADER+20]=count;
+   view(packet).setUint32(packet.length-4,crc32(packet.subarray(0,packet.length-4)),true);
+   if(parseTunePacket(packet)!==null)return false;
+  }
+  return true;
+ })()`),true);
+});
 test('streaming short receiver distinguishes binary tuning messages from packet feedback and rejects corrupt tuning',()=>{
  const a=app();assert.equal(a.run(`(()=>{
   const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true);

@@ -42,6 +42,7 @@ const TUNE_MAGIC = 0x39544353; // SCT9: fixed-size binary tuning RPC
 const TUNE_METHODS = ['TUNE_BEGIN','TUNE_PREPARE','TUNE_DOWN','CLOSE','ABORT','CLOSE_ACK','CLOSE_FIN','TUNE_RESULT','ABORT_FIN','ABORT_ACK'];
 const TUNE_TIMING = Object.freeze({lead:0.25,tail:0.1});
 const TUNE_DATA_TIMING = Object.freeze({lead:0.25,tail:0});
+const PROBE_COUNTS = Object.freeze([1,2,3,4,8]);
 const CUSTOM_MAGIC = 0x35544353; // SCT5: 1024-byte payload, 24-bit packet index/count
 const CONTROL_MAGIC = 0x31434353; // SCC1, little endian
 const POLL_FRAME = 1;
@@ -1046,7 +1047,7 @@ function tunePacket(message) {
     if(method===2||method===7){if(!Number.isInteger(data.received)||data.received<0||data.received>8)throw new Error('测试结果无效。');body[12]=data.received;}
   } else if(method===1) {
     const spec=validateSpec(p.spec),direction=['both','upload','download'].indexOf(p.direction??'both');
-    if(![2,3,8].includes(p.count)||direction<0)throw new Error('测试包参数无效。');
+    if(!PROBE_COUNTS.includes(p.count)||direction<0)throw new Error('测试包参数无效。');
     f.setUint16(12,spec.low,true);f.setUint16(14,spec.high,true);body[16]=FFT_SIZES.indexOf(spec.fft);
     body[17]=spec.cp;body[18]=spec.mode;body[19]=spec.fec;body[20]=p.count;body[21]=direction;
     if(!Number.isInteger(p.id)||p.id<0||p.id>0xffffffff)throw new Error('测试标识无效。');f.setUint32(22,p.id,true);
@@ -1070,7 +1071,7 @@ function parseTunePacket(packet) {
     m.params={};
     if(method==='TUNE_PREPARE') {
       try{m.params.spec=validateSpec({low:f.getUint16(12,true),high:f.getUint16(14,true),fft:FFT_SIZES[b[16]],cp:b[17],mode:b[18],fec:b[19]});}catch{return null;}
-      if(![2,3,8].includes(b[20])||b[21]>2)return null;
+      if(!PROBE_COUNTS.includes(b[20])||b[21]>2)return null;
       Object.assign(m.params,{count:b[20],direction:['both','upload','download'][b[21]],id:f.getUint32(22,true)});
     } else if(['TUNE_DOWN','TUNE_RESULT'].includes(method))m.params.id=f.getUint32(12,true);
   }

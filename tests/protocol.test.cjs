@@ -281,11 +281,11 @@ test(duplex+' tuning waits for a lost final '+method+' result before starting fo
   return lost++<5;
  };
  const result=await client.negotiate();
- assert.equal(lost,6);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(lost,6);assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
  const requests=a.log.filter(x=>x.message?.method===method);
  assert.equal(new Set(requests.map(x=>x.message.rid)).size,1,'retries must reuse the cached result');
  assert.ok(requests.some(x=>!x.profile.short),'repeated short-frame failure needs regular RPC fallback');
- assert.equal(a.log.filter(x=>x.kind==='data').length,8);assert.equal(b.log.filter(x=>x.kind==='data').length,8);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);assert.equal(b.log.filter(x=>x.kind==='data').length,4);
  assert.ok(statuses.some(x=>x.includes(method)&&x.includes('持续重试')));
  assert.ok(statuses.some(x=>x.includes('四次挥手')));
  assert.equal(a.log.filter(x=>x.message?.method==='CLOSE').length,1);
@@ -304,7 +304,7 @@ test('a permanently lost tuning result remains cancellable without closing or ac
  const task=assert.rejects(client.negotiate(),/取消/);
  await retrying;await client.cancel();await task;
  assert.equal(a.log.some(x=>x.message?.method==='CLOSE'),false);
- assert.equal(a.log.filter(x=>x.kind==='data').length,8);assert.equal(b.log.filter(x=>x.kind==='data').length,8);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);assert.equal(b.log.filter(x=>x.kind==='data').length,4);
  assert.equal(client.active,null);assert.equal(server.active,null);assert.equal(client.pending.size,0);
 });
 test('regular waveform RPC recovers an undecodable short tuning result without replaying probes',async t=>{
@@ -313,8 +313,8 @@ test('regular waveform RPC recovers an undecodable short tuning result without r
   if(m.method==='TUNE_DOWN'&&m.type==='response'&&m.compact){lost++;return true;}return false;
  };
  const result=await client.negotiate();
- assert.equal(lost,2);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
- assert.equal(a.log.filter(x=>x.kind==='data').length,8);assert.equal(b.log.filter(x=>x.kind==='data').length,8);
+ assert.equal(lost,2);assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);assert.equal(b.log.filter(x=>x.kind==='data').length,4);
  assert.ok(a.log.some(x=>x.message?.method==='TUNE_DOWN'&&!x.profile.short));
  assert.equal(client.active,null);assert.equal(server.active,null);
 });
@@ -336,9 +336,19 @@ test('tuning accepts only unique valid probe contents for the active profile and
 });
 test('longer verification rejects a fast candidate that only passed the short trial',async()=>{
  const {api}=environment(),controller=new AbortController();
- const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===8&&spec.fec>0?0:count,count}),()=>{},controller.signal);
+ const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:count===4&&spec.fec>0?0:count,count}),()=>{},controller.signal);
  const result=await tuner.run(22000);
- assert.equal(result.download.options.spec.fec,0);assert.equal(result.download.received,8);
+ assert.equal(result.download.options.spec.fec,0);assert.equal(result.download.received,4);
+});
+for(const duplex of ['half','full'])test(duplex+' one-packet screens and four-packet verification work through actual waveforms',async t=>{
+ const {client,a,b}=await pair(t,{duplex,wave:true},{duplex,wave:true,dropData:(_index,profile)=>profile.mode>6});
+ const result=await client.negotiate();
+ assert.equal(result.upload.options.spec.mode,8);assert.equal(result.download.options.spec.mode,6);
+ assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
+ const counts=a.log.filter(x=>x.message?.method==='TUNE_PREPARE').map(x=>x.message.params.count);
+ assert.ok(counts.includes(1));assert.ok(counts.every(count=>count===1||count===4));
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);
+ assert.ok(b.log.some(x=>x.kind==='data'&&x.profile.mode===6));
 });
 test('manual frequencies above a peer sampling limit are rejected before file data',async t=>{
  const {client,a}=await pair(t,{}, {maxFrequency:16000});
@@ -370,7 +380,7 @@ test('automatic tuning selects 4096-QAM and independently falls back through low
   b.options.dropData=(_index,profile)=>profile.mode>ceiling;
   const result=await client.negotiate();
   assert.equal(result.download.options.spec.mode,ceiling);assert.equal(result.upload.options.spec.mode,8);
-  assert.equal(result.download.received,8);assert.equal(result.upload.received,8);
+  assert.equal(result.download.received,4);assert.equal(result.upload.received,4);
  }
 });
 test('detailed tuning retains working 16-QAM when higher QAM orders fail longer verification',async()=>{
@@ -382,12 +392,12 @@ test('detailed tuning retains working 16-QAM when higher QAM orders fail longer 
 test('quick negotiation preserves the compact probe budget and adds exactly two four-way close messages',async t=>{
  const {client,a,b,api}=await pair(t);const result=await client.negotiate();
  assert.equal(result.download.options.spec.mode,8);assert.equal(result.tested,1);
- assert.equal(result.download.count,8);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(result.download.count,4);assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
  const requests=a.log.filter(x=>x.kind==='rpc').map(x=>x.message.method);
  assert.equal(requests.filter(x=>x==='TUNE_PREPARE').length,result.tested);
  assert.equal(requests.filter(x=>x==='TUNE_DOWN').length,result.tested);
  assert.equal(requests.includes('TUNE_UP_RESULT'),false);
- assert.equal(a.log.filter(x=>x.kind==='data').length,8);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);
  const logs=[...a.log,...b.log],dataSeconds=logs.filter(x=>x.kind==='data').reduce((n,x)=>n+x.profile.frame/48000,0);
  const rpcSeconds=logs.filter(x=>x.kind==='rpc').reduce((n,x)=>n+(x.profile.short?1:api.rpcPackets(x.message,x.profile.packetBytes).length)*x.profile.frame/48000+
    (x.profile.short&&x.message.fast?api.TUNE_TIMING.lead+api.TUNE_TIMING.tail:0.95),0);
@@ -401,23 +411,23 @@ test('quick negotiation preserves the compact probe budget and adds exactly two 
 });
 test('quick tuning falls back to a verified robust candidate after fast profiles fail final verification',async()=>{
  const {api}=environment(),calls=[];
- const tuner=new api.AutoNegotiator(async(spec,count)=>{calls.push({spec,count});return {up:count,down:count===8&&spec.mode>=4?0:count,count};},()=>{},new AbortController().signal);
+ const tuner=new api.AutoNegotiator(async(spec,count)=>{calls.push({spec,count});return {up:count,down:count===4&&spec.mode>=4?0:count,count};},()=>{},new AbortController().signal);
  const result=await tuner.run(22000);
- assert.ok(result.download.options.spec.mode<4);assert.equal(result.download.count,8);assert.equal(result.download.received,8);
+ assert.ok(result.download.options.spec.mode<4);assert.equal(result.download.count,4);assert.equal(result.download.received,4);
  assert.ok(calls.length<=35);
 });
 test('quick tuning recovers using narrow BPSK when all initial bands fail',async()=>{
  const {api}=environment();
  const tuner=new api.AutoNegotiator(async(spec,count)=>({up:count,down:spec.mode===0&&spec.high<=4000&&spec.cp===3?count:0,count}),()=>{},new AbortController().signal);
  const result=await tuner.run(22000);
- assert.equal(result.download.options.spec.mode,0);assert.equal(result.download.options.spec.high,4000);assert.equal(result.download.received,8);
+ assert.equal(result.download.options.spec.mode,0);assert.equal(result.download.options.spec.high,4000);assert.equal(result.download.received,4);
 });
 test('asymmetric tuning stops probing the confirmed direction and uses different file transfer profiles',async t=>{
  const {client,files,a,b}=await pair(t,{}, {dropData:(_i,p)=>p.mode!==0||p.spec.high>8000||p.spec.cp!==3});
  const result=await client.negotiate();
  assert.equal(result.upload.options.spec.mode,8);assert.equal(result.download.options.spec.mode,0);
- assert.equal(result.download.options.spec.high,8000);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
- assert.equal(a.log.filter(x=>x.kind==='data').length,8,'confirmed upload must not keep sending probes');
+ assert.equal(result.download.options.spec.high,8000);assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4,'confirmed upload must not keep sending probes');
  assert.ok(a.log.some(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE'&&x.message.params.direction==='download'));
  const bytes=Uint8Array.from({length:1000},(_,i)=>i%251);a.log=[];b.log=[];
  await client.transact('put',result.upload.options,file('asymmetric.bin',bytes));
@@ -504,7 +514,7 @@ test('cancelled negotiation clears its estimate without reporting completion',as
 test('quick 4096-QAM negotiation passes full verification through actual waveforms',async t=>{
  const {client}=await pair(t,{wave:true},{wave:true});const result=await client.negotiate();
  for(const direction of ['upload','download']){
-  assert.equal(result[direction].options.spec.mode,8);assert.equal(result[direction].received,8);
+  assert.equal(result[direction].options.spec.mode,8);assert.equal(result[direction].received,4);
  }
 });
 for(const mode of [6,7,8])test('simplex sends and receives QAM mode '+mode+' through actual waveforms',async t=>{
@@ -515,13 +525,13 @@ for(const mode of [6,7,8])test('simplex sends and receives QAM mode '+mode+' thr
  assert.equal(received.length,1);assert.deepEqual(Uint8Array.from(received[0].content),bytes);assert.equal(b.log.length,0);
 });
 
-test('both tuning modes retain initial 16-block windows even when verification receives only seven packets',async()=>{
+test('both tuning modes retain initial 16-block windows at their verification thresholds',async()=>{
  const {api}=environment();
  for(const thorough of [false,true]){
   const tuner=new api.AutoNegotiator(async(_spec,count)=>({up:count,down:count===8?7:count,count}),()=>{},new AbortController().signal);
   const result=await tuner.run(22000,thorough);
   assert.equal(result.upload.options.window,16);assert.equal(result.download.options.window,16);
-  assert.equal(result.download.received,7);assert.equal(result.download.options.adaptive,true);
+  assert.equal(result.download.received,thorough?7:4);assert.equal(result.download.options.adaptive,true);
  }
 });
 for(const op of ['put','get'])test(op+' keeps 16-block windows despite frequent packet loss and missing feedback',async t=>{
@@ -553,11 +563,11 @@ test('lost tuning response switches to guarded timing without replaying verified
  let lost=false;const {client,server,a,b}=await pair(t,{}, {dropMessage:m=>{
   if(m.method==='TUNE_PREPARE'&&!lost){lost=true;return true;}return false;
  }});
- const result=await client.negotiate();assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ const result=await client.negotiate();assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
  const prepare=a.log.filter(x=>x.kind==='rpc'&&x.message.method==='TUNE_PREPARE');
  assert.deepEqual(prepare.map(x=>x.message.fast),[true,false]);
  for(const transport of [a,b]){
-  const data=transport.log.filter(x=>x.kind==='data');assert.equal(data.length,8);
+  const data=transport.log.filter(x=>x.kind==='data');assert.equal(data.length,4);
   assert.ok(data.every(x=>x.timing===undefined));
  }
  assert.equal(server.active,null);
@@ -775,17 +785,17 @@ test('full duplex probes overlap in both directions and collect statistics after
   transport.sendData=async(...args)=>{arrivals++;if(arrivals===2){overlap=true;release();}await gate;return original(...args);};
  }
  const result=await client.negotiate();
- assert.equal(overlap,true);assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(overlap,true);assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
  assert.equal(result.upload.options.duplex,'full');assert.equal(result.upload.options.window,undefined);
- assert.equal(a.log.filter(x=>x.kind==='data').length,8);assert.equal(b.log.filter(x=>x.kind==='data').length,8);
+ assert.equal(a.log.filter(x=>x.kind==='data').length,4);assert.equal(b.log.filter(x=>x.kind==='data').length,4);
  assert.ok(a.log.some(x=>x.message?.method==='TUNE_RESULT'));assert.equal(server.active,null);
 });
 test('full duplex lost probe responses do not replay probe trains',async t=>{
  const lost=new Set();const {client,a,b}=await fullPair(t,{}, {dropMessage:m=>{
   if(m.type==='response'&&['TUNE_DOWN','TUNE_RESULT'].includes(m.method)&&!lost.has(m.method)){lost.add(m.method);return true;}return false;
  }});
- const result=await client.negotiate();assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
- assert.equal(lost.size,2);assert.equal(a.log.filter(x=>x.kind==='data').length,8);assert.equal(b.log.filter(x=>x.kind==='data').length,8);
+ const result=await client.negotiate();assert.equal(result.upload.received,4);assert.equal(result.download.received,4);
+ assert.equal(lost.size,2);assert.equal(a.log.filter(x=>x.kind==='data').length,4);assert.equal(b.log.filter(x=>x.kind==='data').length,4);
 });
 for(const [c,s] of [['full','half'],['half','full']])test('mismatched '+c+'/'+s+' modes reject transfer and tuning before sending data',async t=>{
  const {client,server,a,b}=await pair(t,{duplex:c},{duplex:s});
@@ -831,7 +841,7 @@ for(const mode of [7,8])for(const adaptive of [false,true])test('full duplex QAM
 });
 test('full duplex automatic negotiation verifies 4096-QAM through actual waveforms',async t=>{
  const {client}=await fullPair(t,{wave:true},{wave:true});const result=await client.negotiate();
- for(const direction of ['upload','download']){assert.equal(result[direction].options.spec.mode,8);assert.equal(result[direction].received,8);}
+ for(const direction of ['upload','download']){assert.equal(result[direction].options.spec.mode,8);assert.equal(result[direction].received,4);}
 });
 
 for(const duplex of ['half','full'])for(const thorough of [false,true])test(duplex+' '+(thorough?'detailed':'quick')+' negotiation leaves local manual/off filter settings unchanged and sends no noise requests',async t=>{
@@ -848,7 +858,7 @@ for(const duplex of ['half','full'])for(const thorough of [false,true])test(dupl
    assert.equal(entry.message.params?.noise,undefined);assert.equal(entry.message.data?.noise,undefined);
   }
  }
- assert.equal(result.upload.received,8);assert.equal(result.download.received,8);
+ assert.equal(result.upload.received,thorough?8:4);assert.equal(result.download.received,thorough?8:4);
  assert.equal(client.active,null);assert.equal(server.active,null);
 });
 
@@ -858,13 +868,13 @@ for(const thorough of [false,true])for(const shortest of [5,4,0])test((thorough?
   seen.add(spec.cp);
   // Detailed search rejects short prefixes during screening; quick search also
   // exercises the case where screening passes but final verification fails.
-  const received=(thorough||count===8)&&ratios[spec.cp]<ratios[shortest]?0:count;
+  const received=(thorough||count===4)&&ratios[spec.cp]<ratios[shortest]?0:count;
   return {up:received,down:received,count};
  },()=>{},new AbortController().signal);
  const result=await tuner.run(22000,thorough);
  for(const direction of ['upload','download']) {
   assert.equal(result[direction].options.spec.cp,shortest);
-  assert.equal(result[direction].received,8);
+  assert.equal(result[direction].received,thorough?8:4);
  }
  assert.ok(seen.has(5));if(shortest!==5)assert.ok(seen.has(4));
 });
