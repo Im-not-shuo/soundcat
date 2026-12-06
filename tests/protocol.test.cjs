@@ -60,7 +60,7 @@ test('server remains silent until a client asks and returns complete files list'
  assert.equal(b.log.length,0);
  const list=await client.transact('list',options);
  assert.deepEqual(Array.from(list,x=>x.path),['dir/a.txt','b.txt']);assert.equal(server.active,null);assert.equal(server.running,true);
- assert.ok(b.log.filter(x=>x.kind==='rpc').every(x=>x.profile.spec.low===2000&&x.profile.spec.high===10000));
+ assert.ok(b.log.filter(x=>x.kind==='rpc').every(x=>x.profile.spec.low===2000&&x.profile.spec.high===8000));
 });
 test('client downloads selected files file with negotiated arbitrary frequency',async t=>{
  const {files,client,b}=await pair(t);const bytes=Uint8Array.from({length:80000},(_,i)=>i%251);files.files.set('folder/selected.bin',bytes);
@@ -185,10 +185,13 @@ test('server refuses concurrent sessions while preserving current transfer',asyn
  assert.equal(server.active.sid,sid);
 });
 test('entire client upload and download work through actual negotiated sound waveforms',async t=>{
- const {files,client}=await pair(t,{wave:true},{wave:true});const bytes=Uint8Array.from({length:1500},(_,i)=>i%239);
+ const {files,client,a,b}=await pair(t,{wave:true},{wave:true});const bytes=Uint8Array.from({length:1500},(_,i)=>i%239);
  await client.transact('put',options,file('wave.bin',bytes));
  files.files.set('wave.bin',files.uploads.get('wave.bin')); // Explicit selection by the service user.
  const result=await client.transact('get',options,'wave.bin');assert.deepEqual(Uint8Array.from(result.content),bytes);assert.equal(files.writes,1);
+ for(const entry of [...a.log,...b.log].filter(x=>x.kind!=='data')){
+  assert.equal(entry.profile.spec.low,2000);assert.equal(entry.profile.spec.high,8000);
+ }
 });
 test('cancel while waiting for a report releases both sessions and never writes a partial upload',async t=>{
  const {client,server,files,a}=await pair(t,{dropData:()=>true});
@@ -329,7 +332,7 @@ test('tuning accepts only unique valid probe contents for the active profile and
  const {api}=environment(),p=api.createProbe({spec:api.CONTACT_SPEC,id:4,count:3});
  const packet={id:4,count:3,index:0,block:p.record.slice(0,api.PAYLOAD),profile:api.customProfile(api.CONTACT_SPEC)};
  api.acceptProbe(p,{...packet,id:5});api.acceptProbe(p,{...packet,index:-1});
- api.acceptProbe(p,{...packet,profile:api.customProfile({...api.CONTACT_SPEC,high:8000})});
+ api.acceptProbe(p,{...packet,profile:api.customProfile({...api.CONTACT_SPEC,high:6000})});
  api.acceptProbe(p,{...packet,block:new Uint8Array(api.PAYLOAD)});assert.equal(p.seen.size,0);
  api.acceptProbe(p,packet);api.acceptProbe(p,packet);assert.equal(p.seen.size,1);
  assert.throws(()=>api.createProbe({spec:api.CONTACT_SPEC,id:4,count:1000}));
@@ -728,11 +731,14 @@ for(const op of ['put','get','list'])test('full duplex '+op+' acknowledges each 
  assert.equal(client.active,null);assert.equal(server.active,null);
 });
 test('full duplex data and per-packet ACK pass real waveform encoding in both directions',async t=>{
- const {client,files}=await fullPair(t,{wave:true},{wave:true});
+ const {client,files,a,b}=await fullPair(t,{wave:true},{wave:true});
  const bytes=Uint8Array.from({length:800},(_,i)=>i%251);files.files.set('wave.bin',bytes);
  await client.transact('put',options,file('wave.bin',bytes));
  assert.deepEqual(files.uploads.get('wave.bin'),bytes);
  const result=await client.transact('get',options,'wave.bin');assert.deepEqual(Uint8Array.from(result.content),bytes);
+ for(const entry of [...a.log,...b.log].filter(x=>x.kind!=='data')){
+  assert.equal(entry.profile.spec.low,2000);assert.equal(entry.profile.spec.high,8000);
+ }
 });
 test('full duplex selectively retries lost data, ACK and final receipt without duplicate writes',async t=>{
  let dataLoss=2,ackLoss=2,completeLoss=1;

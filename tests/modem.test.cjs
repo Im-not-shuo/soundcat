@@ -199,7 +199,7 @@ test('custom frequency bands and every modulation/FEC combination decode',()=>{
 test('custom full and short frames stream through their explicit receivers',()=>{
  const a=app();
  for(const short of [false,true])assert.equal(a.run(`(()=>{
-  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},${short});
+  const p=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},${short});
   const frame=${short}?controlPacket({kind:'poll',short:true,id:1,seq:1,start:0,size:64,count:64,bitmap:new Uint8Array(8)}):buildPacket(CUSTOM_MAGIC,1,0,1,Uint8Array.of(42));
   const wave=modulateFrame(frame,p),all=new Float32Array(wave.length+4096);all.set(wave,2048);
   let received=0;const r=new Receiver(()=>{received++;return false;},p);
@@ -228,7 +228,7 @@ test('fragmented requests reassemble out of order and reject duplicate delivery'
 });
 test('parallel bootstrap and negotiated decoders handle alternating full, short and fallback frames',()=>{
  const a=app();const result=a.run(`(()=>{
-  const contact=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0});
+  const contact=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0});
   const short=customProfile(contact.spec,true),data=customProfile({low:2500,high:6500,fft:1024,cp:3,mode:2,fec:0});
   const fallback=customProfile({...data.spec,mode:0});
   const waves=[modulateFrame(rpcPackets({v:6,type:'request'})[0],contact),
@@ -285,7 +285,7 @@ test('QAM short and full frames retain CRC rejection of corrupt contents',()=>{
 });
 test('streaming receivers decode all QAM fallback stages alongside the fixed contact channel',()=>{
  const a=app();const result=a.run(`(()=>{
-  const contact=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0}),short=customProfile(contact.spec,true);
+  const contact=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0}),short=customProfile(contact.spec,true);
   const data=transferProfiles({low:3000,high:14000,fft:1024,cp:0,mode:8,fec:3},true);
   const waves=[modulateFrame(rpcPackets({v:6,type:'request'})[0],contact),
    ...data.map((p,i)=>modulatePacket(new Uint8Array(PAYLOAD).fill(42),99,i,data.length,p)),
@@ -303,7 +303,7 @@ test('streaming receivers decode all QAM fallback stages alongside the fixed con
 
 test('compact fragmented RPC decodes from streaming audio with Unicode and duplicate fragments',()=>{
  const a=app();assert.equal(a.run(`(()=>{
-  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},false,RPC_PACKET);
+  const p=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},false,RPC_PACKET);
   const message={name:'声波'.repeat(90),v:8},packets=rpcPackets(message,RPC_PACKET),assembler=new MessageAssembler();
   let result=null,received=0;const r=new Receiver(packet=>{received++;result=assembler.accept(packet)||result;return false;},p);
   for(const packet of [packets[1],...packets]){
@@ -323,7 +323,7 @@ test('compact RPC accepts the maximum fragmented request and rejects oversize JS
 
 test('binary tuning messages preserve all fields through 64-byte waveform frames',()=>{
  const a=app();const result=a.run(`(()=>{
-  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true),sid='00000000ffffffff';let checked=0;
+  const p=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},true),sid='00000000ffffffff';let checked=0;
   for(const fast of [false,true])for(const method of TUNE_METHODS)for(const type of ['request','response']){
    const spec={low:100,high:22000,fft:4096,cp:3,mode:8,fec:3};
    const params=method==='TUNE_PREPARE'?{spec,count:8,direction:'download',id:0xffffffff}:['TUNE_DOWN','TUNE_RESULT'].includes(method)?{id:0}:{};
@@ -340,7 +340,7 @@ test('binary tuning messages preserve all fields through 64-byte waveform frames
 test('binary tuning accepts short and legacy probe counts and rejects unsupported counts',()=>{
  const a=app();assert.equal(a.run(`(()=>{
   const message={v:14,sid:'0123456789abcdef',rid:1,method:'TUNE_PREPARE',type:'request',compact:true,fast:true,
-   params:{spec:{low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},count:1,id:123,direction:'both'}};
+   params:{spec:{low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},count:1,id:123,direction:'both'}};
   for(const count of [1,2,3,4,8]){
    message.params.count=count;
    if(parseTunePacket(tunePacket(message))?.params.count!==count)return false;
@@ -357,7 +357,7 @@ test('binary tuning accepts short and legacy probe counts and rejects unsupporte
 });
 test('streaming short receiver distinguishes binary tuning messages from packet feedback and rejects corrupt tuning',()=>{
  const a=app();assert.equal(a.run(`(()=>{
-  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true);
+  const p=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},true);
   const m={v:9,sid:'0123456789abcdef',rid:42,method:'TUNE_BEGIN',type:'request',compact:true,fast:true,params:{}};
   const good=tunePacket(m),bad=good.slice();bad[HEADER+4]^=1;
   if(parseTunePacket(bad)!==null)return false;
@@ -401,7 +401,7 @@ test('incremental file CRC matches whole-file CRC across empty and irregular chu
 
 test('full duplex ACK and rejection frames preserve 24-bit indexes and reject malformed feedback',()=>{
  const a=app();assert.equal(a.run(`(()=>{
-  const p=customProfile({low:2000,high:10000,fft:2048,cp:3,mode:0,fec:0},true);
+  const p=customProfile({low:2000,high:8000,fft:2048,cp:3,mode:0,fec:0},true);
   for(const start of [65535,65536,MAX_PACKETS-1])for(const kind of ['ack','reject','complete']) {
    const frame={kind,short:true,id:123,seq:start&65535,start,size:1,count:MAX_PACKETS,received:kind==='reject'?0:1,bitmap:new Uint8Array(1)};
    const bytes=controlPacket(frame),decoded=demodulatePacket(modulateFrame(bytes,p),0,p);

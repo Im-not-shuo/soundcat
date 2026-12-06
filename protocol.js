@@ -1,6 +1,6 @@
 'use strict';
 // Both roles use this immutable rendezvous channel, including tuning reports.
-const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
+const CONTACT_SPEC = Object.freeze({low:2000, high:8000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
@@ -750,7 +750,7 @@ class SoundNode {
     const s=this.newSession(sessionId(),{spec:CONTACT_SPEC,window:4,adaptive:false});s.op='tune';this.active=s;
     this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
-      await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
+      await this.start();this.status('正在通过 2–8 kHz 联络信道启动自动协商…');
       const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex},s);
       if((remote.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致。');
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');

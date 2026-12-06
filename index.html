@@ -18,7 +18,7 @@
 <p>服务端选择要共享的本机文件并静默监听，客户端主动请求列表、下载或上传。两台设备之间的文件与请求均通过声音传输。</p></header>
 <section><label>传输模式<select id="transmission-mode"><option value="half">半双工：自动协商与缺包补发</option><option value="full">全双工：同时收发与逐包 ACK</option><option value="simplex">单工：只发送，不应答</option></select></label></section>
 <section id="half-role" class="role-bar"><label for="role">本机角色</label><select id="role"><option value="client">客户端</option><option value="server">服务端</option></select>
-<p class="hint">联络参数固定：2–10 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
+<p class="hint">联络参数固定：2–8 kHz · BPSK · 1/2 纠错 · FFT 2048 · 循环前缀 1/2。不需要手动匹配。</p></section>
 <output id="warning" role="alert"></output>
 <section id="server-panel" hidden>
 <h2>服务端共享文件</h2><p>选择本机允许客户端下载的文件。客户端获取的列表仅包含这里选中的文件。</p>
@@ -1587,7 +1587,7 @@ class AutoNegotiator {
 // Source: protocol.js
 'use strict';
 // Both roles use this immutable rendezvous channel, including tuning reports.
-const CONTACT_SPEC = Object.freeze({low:2000, high:10000, fft:2048, cp:3, mode:0, fec:0});
+const CONTACT_SPEC = Object.freeze({low:2000, high:8000, fft:2048, cp:3, mode:0, fec:0});
 const CONTACT_PROFILE = customProfile(CONTACT_SPEC);
 const CONTACT_RPC = customProfile(CONTACT_SPEC,false,RPC_PACKET);
 const CONTACT_SHORT = customProfile(CONTACT_SPEC, true);
@@ -2337,7 +2337,7 @@ class SoundNode {
     const s=this.newSession(sessionId(),{spec:CONTACT_SPEC,window:4,adaptive:false});s.op='tune';this.active=s;
     this.estimate({kind:'probe',state:'正在联络，等待两端频率能力'});
     try {
-      await this.start();this.status('正在通过 2–10 kHz 联络信道启动自动协商…');
+      await this.start();this.status('正在通过 2–8 kHz 联络信道启动自动协商…');
       const remote=await this.call('TUNE_BEGIN',{duplex:this.duplex},s);
       if((remote.duplex??'half')!==this.duplex)throw new Error('两端传输模式不一致。');
       if(!Number.isInteger(remote.maxFrequency)||remote.maxFrequency<10000||remote.maxFrequency>22000)throw new Error('服务端频率能力无效。');
