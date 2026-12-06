@@ -534,7 +534,7 @@ test('both tuning modes retain initial 16-block windows at their verification th
   assert.equal(result.download.received,thorough?7:4);assert.equal(result.download.options.adaptive,true);
  }
 });
-for(const op of ['put','get'])test(op+' keeps 16-block windows despite frequent packet loss and missing feedback',async t=>{
+for(const op of ['put','get'])test(op+' keeps 16-block windows with 5–15% loss and missing feedback',async t=>{
  const lost=new Set();let lostReplies=3;
  const senderOptions={dropData:index=>{if(index%19===0&&!lost.has(index)){lost.add(index);return true;}return false;}};
  const receiverOptions={dropControl:frame=>['report','complete'].includes(frame.kind)&&lostReplies-->0};
@@ -1084,6 +1084,55 @@ test('half-duplex windows accept only 4, 8, 16 and 32 blocks',()=>{
  for(const window of [4,8,16,32])assert.equal(validate({...options,window}).window,window);
  for(const window of [0,1,2,3,5,17,33,4.5,'32'])assert.throws(()=>validate({...options,window}),/参数无效/);
  assert.equal(validate({...options,duplex:'full',window:undefined}).window,undefined);
+});
+test('window adaptation requires two consecutive strict threshold samples and resets after neutral windows',()=>{
+ const {api}=environment(),messages=[];
+ const sender=new api.ReliableTransfer({status:text=>messages.push(text)},{info:{count:1},options:{...options,window:16}});
+ const observed=[];
+ for(const missing of [4,5,4,15,16,10,16,16,4,4]){sender.adjustWindow(missing,100);observed.push(sender.window);}
+ assert.deepEqual(observed,[16,16,16,16,16,16,16,8,8,16]);
+ assert.equal(messages.length,2);assert.match(messages[0],/窗口降档/);assert.match(messages[1],/窗口升档/);
+ for(const missing of [5,5,15,15])sender.adjustWindow(missing,100);
+ assert.equal(sender.window,16,'exactly 5% and 15% must remain neutral');
+});
+test('window adaptation respects both limits, resets streaks after each step and can be disabled',()=>{
+ const {api}=environment();
+ for(const adaptive of [false,true]){
+  const sender=new api.ReliableTransfer({status(){}},{info:{count:1},options:{...options,window:16,adaptive}}),trace=[];
+  for(const missing of [20,20,20,20,20,20,0,0,0,0,0,0,0,0]){sender.adjustWindow(missing,100);trace.push(sender.window);}
+  assert.deepEqual(trace,adaptive?[16,8,8,4,4,4,4,8,8,16,16,32,32,32]:Array(14).fill(16));
+ }
+});
+for(const op of ['put','get'])for(const scenario of ['low loss with repeated repairs','high loss then recovery'])
+test(op+' adjusts complete send windows under '+scenario,async t=>{
+ const {client,files,a,b}=await pair(t),sender=op==='put'?a:b,receiver=op==='put'?b:a;
+ const growing=scenario.startsWith('low'),initial=growing?8:32,batches=[],seen=new Set(),remainingDrops=new Map();
+ const send=sender.sendData.bind(sender);let lostReplies=0;
+ sender.sendData=async(record,info,indexes,...args)=>{
+  if(!seen.has(indexes[0])){
+   // A new train cannot start until all missing packets in the prior window
+   // have actually been delivered, even when the next window changes size.
+   assert.ok([...remainingDrops.values()].every(value=>value<0));
+   batches.push(indexes.length);for(const index of indexes)seen.add(index);
+   const loss=growing?0.03:batches.length<=6?0.2:0;
+   for(const index of indexes.slice(0,Math.floor(indexes.length*loss)))remainingDrops.set(index,growing?8:1);
+  }
+  return send(record,info,indexes,...args);
+ };
+ sender.options.dropData=index=>{
+  if(!remainingDrops.has(index))return false;
+  const left=remainingDrops.get(index);remainingDrops.set(index,left-1);return left>0;
+ };
+ // Recovering a lost bitmap must neither count as another window nor inflate
+ // data loss. The receiving side returns the same first-attempt information.
+ receiver.options.dropControl=frame=>frame.kind==='report'&&lostReplies++<2;
+ const bytes=Uint8Array.from({length:(growing?2500:4300)*1024},(_,i)=>i%251);
+ files.files.set('window-loss.bin',bytes);
+ const result=await client.transact(op,{...options,window:initial},op==='put'?file('window-loss.bin',bytes):'window-loss.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('window-loss.bin'):Uint8Array.from(result.content),bytes);
+ const expected=growing?[128,128,256,256,512,512,512]:[512,512,256,256,128,128,64,64,128,128,256,256,512,512];
+ assert.deepEqual(batches.slice(0,expected.length),expected);
+ assert.ok(sender.log.filter(x=>x.kind==='poll').every(x=>x.frame.size<=256));
 });
 for(const op of ['put','get'])test(op+' sends 512 packets before querying and repairs both halves before starting the next 32-block window',async t=>{
  const {client,files,a,b}=await pair(t),sender=op==='put'?a:b,receiver=op==='put'?b:a;

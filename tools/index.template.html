@@ -29,10 +29,13 @@
 <div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
 <p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
 <output id="negotiation-result" aria-live="polite"></output>
+<div id="negotiation-details" class="table-wrap" role="region" aria-label="上传和下载协商参数" tabindex="0" hidden>
+<table class="negotiation-table"><thead><tr><th scope="col">方向</th><th scope="col">频带</th><th scope="col">FFT</th><th scope="col">调制</th><th scope="col">纠错</th><th scope="col">循环前缀</th><th scope="col">确认方式</th><th scope="col">复核</th><th scope="col">估计速率</th></tr></thead><tbody id="negotiation-rows"></tbody></table>
+</div>
 
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
-<div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
+<div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file" aria-describedby="upload-file-info"><p id="upload-file-info" class="hint" aria-live="polite" hidden></p><button id="upload" disabled>上传到服务端</button></div>
 
 </section>
 <section id="simplex-panel" hidden><h2>单工传输</h2>
@@ -54,8 +57,8 @@
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label id="window-label">发送窗口（块）<select id="window"><option>4</option><option>8</option><option selected>16</option><option>32</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口、升降调制与补发参数</span></label>
-<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应可逐步扩大到 32 块，缺包或查询超时不会缩窗。</p>
+</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动调整窗口、升降调制与补发参数</span></label>
+<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应后，连续两个窗口首发缺包率小于 5% 时升一档，大于 15% 时降一档；5%–15%（含边界）保持不变并重新计数。</p>
 <p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，持续高丢包会降低后续新包的调制阶数；连续低丢包时逐级升回初始档位。补发包仍逐级使用更稳健的参数，最近状态显示升降档原因。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>

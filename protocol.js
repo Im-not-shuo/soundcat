@@ -83,7 +83,7 @@ class ReliableTransfer {
       this.node.status('自动'+(direction>0?'降档':'升档')+'：后续新包 '+label(previous)+' → '+label(profile)+
         '；最近一组新包首发未确认率 '+(loss*100).toFixed(1)+'%。');
     });
-    this.window=session.options.window; this.clean=0; this.resent=0;
+    this.window=session.options.window; this.goodWindows=0; this.badWindows=0; this.resent=0;
     this.complete=false; this.sent=0;this.known=0;this.missing=0;
   }
   report() {
@@ -128,16 +128,31 @@ class ReliableTransfer {
     this.report(); return missing;
   }
   async repair(indexes, span) {
-    let targets=indexes.filter(i=>this.status[i]!==1), clean=true;
-    this.session.feedbackDelayed=false;
+    let targets=indexes.filter(i=>this.status[i]!==1), firstMissing=null;
     while (targets.length) {
       aborted(this.session.abort.signal);
       const missing=await this.query(targets,span);
-      if (!missing.length) return clean && !this.session.feedbackDelayed;
-      clean=false;
+      // Only the first valid report describes the original data train. Later
+      // reports cover repairs; lost feedback itself is not a data loss sample.
+      if(firstMissing===null)firstMissing=missing.length;
+      if (!missing.length) return firstMissing;
       await this.send(missing,true); targets=missing;
     }
-    return clean;
+    return firstMissing??0;
+  }
+  adjustWindow(missing,total) {
+    if(!this.session.options.adaptive||!total)return;
+    // Strict thresholds leave 5–15% (inclusive) neutral. Count complete send
+    // windows, including both feedback segments of a 32-block window.
+    this.goodWindows=missing*100<total*5?this.goodWindows+1:0;
+    this.badWindows=missing*100>total*15?this.badWindows+1:0;
+    const direction=this.goodWindows>=2?1:this.badWindows>=2?-1:0;
+    if(!direction)return;
+    this.goodWindows=0;this.badWindows=0;
+    const previous=this.window,index=HALF_WINDOWS.indexOf(previous);
+    this.window=HALF_WINDOWS[Math.max(0,Math.min(HALF_WINDOWS.length-1,index+direction))];
+    if(this.window!==previous)this.node.status('半双工窗口'+(direction>0?'升档':'降档')+'：'+previous+' → '+this.window+
+      ' 块；本窗口首发缺包率 '+(missing/total*100).toFixed(1)+'%。');
   }
   async run() {
     this.node.beginEstimate(this.session);
@@ -149,18 +164,12 @@ class ReliableTransfer {
       // A 32-block send window contains 512 packets. Keep each short feedback
       // bitmap within its 256-packet capacity and finish every part before
       // allowing any new data from the next send window.
-      let clean=true;
+      let missing=0;
       for(let at=0;at<size&&!this.complete;at+=SHORT_WINDOW_PACKETS) {
         const part=indexes.slice(at,at+SHORT_WINDOW_PACKETS);
-        const partClean=await this.repair(part,{start:offset+at,size:part.length});
-        clean=clean&&partClean;
+        missing+=await this.repair(part,{start:offset+at,size:part.length});
       }
-      if (this.session.options.adaptive) {
-        this.clean=clean ? this.clean+1 : 0;
-        // Selective repair handles loss without increasing future query overhead.
-        // Smaller manually selected windows may grow, but never shrink on loss.
-        if (this.clean>=2) { this.window=Math.min(HALF_WINDOWS.at(-1),this.window*2); this.clean=0; }
-      }
+      this.adjustWindow(missing,size);
       offset+=size;
     }
     return {complete:this.complete, unresolved:this.status.length-this.known};
@@ -420,7 +429,6 @@ class SoundNode {
           return response;
         }
       } finally {clearTimeout(w.timer);if(this.pollWait===w)this.pollWait=null;}
-      session.feedbackDelayed=true;
       session.estimate?.pause();this.estimate({kind:'transfer',state:'等待对端应答，暂无法估算'});
       if(!attempt)this.status('等待'+(this.role==='server'?'客户端':'服务端')+'回应，将持续重试当前窗口查询；可取消当前传输。');
       await waitMs(this.retryDelay,session.abort.signal);

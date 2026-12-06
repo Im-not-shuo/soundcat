@@ -100,7 +100,7 @@ function renderControls(){
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
   $('half-status-hint').hidden=transmissionMode!=='half';
-  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动扩大窗口、升降调制与补发参数';
+  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动调整窗口、升降调制与补发参数';
   if(oneWay||transmissionMode==='full')$('window').disabled=true;
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
@@ -120,6 +120,9 @@ function renderControls(){
   $('tuning-depth').disabled=active;
   $('transfer-direction').disabled=active||oneWay;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
+  const uploadFile=$('upload-file').files[0];
+  $('upload-file-info').hidden=!uploadFile;
+  $('upload-file-info').textContent=uploadFile?'文件大小：'+sizeLabel(uploadFile.size):'';
   const cancelling=Boolean(node?.active?.cancellation&&!node.active.cancellation.done);
   $('cancel').disabled=cancelling||(!node?.active&&!simplex?.active);
   $('cancel').textContent=cancelling?'正在确认取消…':'取消当前传输';
@@ -142,6 +145,22 @@ function getSimplex(){
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
+function showNegotiation(message,result=null){
+  $('negotiation-result').textContent=message;
+  $('negotiation-details').hidden=!result;
+  const rows=$('negotiation-rows');rows.replaceChildren();
+  if(!result)return;
+  const prefixes=['1/8','1/4','3/8','1/2','1/16','1/32'];
+  for(const direction of ['upload','download']) {
+    const measured=result[direction],settings=measured.options,spec=settings.spec;
+    const row=document.createElement('tr'),heading=document.createElement('th');
+    heading.scope='row';heading.textContent=direction==='upload'?'上传':'下载';row.append(heading);
+    for(const value of [spec.low+'–'+spec.high+' Hz',spec.fft,MODES[spec.mode].toUpperCase(),
+      FEC_LABELS[spec.fec],prefixes[spec.cp],transmissionMode==='full'?'逐包 ACK':settings.window+' 块/窗口',
+      measured.received+'/'+measured.count,measured.estimatedKbps.toFixed(2)+' kbps'])cell(row,value);
+    rows.append(row);
+  }
+}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
 function saveLink(file,name){if(resultURL)URL.revokeObjectURL(resultURL);resultURL=URL.createObjectURL(file);
   const link=$('download-result');link.href=resultURL;link.download=name;link.textContent='保存文件：'+name;link.hidden=false;}
@@ -213,18 +232,13 @@ $('download-file').addEventListener('click',()=>action(()=>request('get',selecte
 $('upload-file').addEventListener('change',renderControls);
 $('upload').addEventListener('click',()=>action(()=>request('put',$('upload-file').files[0])));
 $('auto-negotiate').addEventListener('click',()=>action(async()=>{
-  if(busy)return;busy=true;renderControls();$('negotiation-result').textContent='正在探测，请保持两端设备位置不变…';
+  if(busy)return;busy=true;renderControls();showNegotiation('正在探测，请保持两端设备位置不变…');
   try {
     const n=await getNode(),result=await n.negotiate({thorough:$('tuning-depth').value==='thorough'});
     for(const direction of ['upload','download'])directionSettings[direction]=result[direction].options;
     showSettings(directionSettings[settingsDirection]);
-    $('negotiation-result').textContent='已分别应用：'+['upload','download'].map(direction=>{
-      const measured=result[direction],settings=measured.options;
-      return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
-        ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
-        (transmissionMode==='full'?' · 逐包 ACK · 复核 ':' · '+settings.window+' 块/窗口 · 复核 ')+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
-    }).join('；')+'（非保证速率）。';
-  }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
+    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。',result);
+  }catch(error){showNegotiation('协商未完成，保留原传输参数。');throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
@@ -239,6 +253,7 @@ $('transmission-mode').addEventListener('change',()=>action(async()=>{
   transmissionMode=$('transmission-mode').value;
   if(transmissionMode!=='simplex')directionSettings=duplexSettings[transmissionMode];
   showSettings(transmissionMode==='simplex'?simplexSettings:directionSettings[settingsDirection]);
+  showNegotiation('传输模式已切换，可重新自动协商。');
   if(transmissionMode==='simplex')$('data-settings').open=true;
 }));
 $('simplex-role').addEventListener('change',renderControls);
@@ -255,13 +270,13 @@ $('transfer-direction').addEventListener('change',()=>action(async()=>{
   try{directionSettings[settingsDirection]=options();}catch(error){$('transfer-direction').value=settingsDirection;throw error;}
   settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
 }));
-for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
+for(const id of controls)$(id).addEventListener('change',()=>{summary();showNegotiation('参数已手动修改，可重新自动协商。');});
 for(const id of ['highpass-mode','highpass-frequency'])$(id).addEventListener('change',()=>action(async()=>{
   const settings=filterOptions();
   if(node)node.transport.setHighpass(settings);
   if(simplex)simplex.transport.setHighpass(settings);
   if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings}).filterState());
-  $('negotiation-result').textContent='接收滤波已修改，请重新自动协商验证效果。';
+  showNegotiation('接收滤波已修改，请重新自动协商验证效果。');
 }));
 window.addEventListener('resize',()=>spectrumDisplay.draw());
 $('resume-connection').addEventListener('click',recoverActivity);

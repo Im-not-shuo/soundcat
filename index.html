@@ -7,6 +7,7 @@
 <title>Soundcat · 声波文件分享</title><style>
 :root{font:16px/1.6 system-ui,-apple-system,sans-serif;color-scheme:light dark;color:#183237;background:#edf3f3}*{box-sizing:border-box}body{margin:0}main{max-width:880px;margin:auto;padding:32px 18px}header{padding:10px 0 20px}h1{font-size:clamp(1.8rem,5vw,2.5rem);margin:0 0 12px;letter-spacing:-.04em}h2{font-size:1.2rem;margin:0 0 10px}p{margin:8px 0 16px}.eyebrow{font-size:.8rem;letter-spacing:.2em;font-weight:700;color:#286e72}section{background:#fff;border:1px solid #cfdddd;border-radius:14px;padding:22px;margin:0 0 18px}label{display:block}input,select,button,.button{font:inherit}input[type=text],input[type=number],select{display:block;max-width:100%;width:100%;padding:9px 10px;border:1px solid #a9bebe;border-radius:7px;margin-top:5px;background:#f8fbfb;color:inherit}button,.button{display:inline-block;background:#146268;color:white;border:0;border-radius:8px;padding:10px 14px;text-decoration:none;cursor:pointer}button:disabled,input:disabled,select:disabled{opacity:.5;cursor:default}.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap;margin:16px 0}.row>label{flex:1;min-width:180px}.role-bar select{max-width:230px}.hint,footer{font-size:.88rem;color:#526b70}.settings{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:16px 0}.check{display:flex;gap:8px;align-items:center}details{margin:16px 0}summary{cursor:pointer;font-weight:600}.table-wrap{overflow:auto;margin:16px 0;max-height:360px}table{border-collapse:collapse;width:100%;font-size:.92rem}th,td{text-align:left;padding:10px 8px;border-bottom:1px solid #dae4e4;overflow-wrap:anywhere}th{color:#526b70}td button{font-size:.8rem;padding:6px 10px}input[type=file]{display:block;max-width:100%;margin:8px 0}.upload{border-top:1px solid #dae4e4;margin-top:20px;padding-top:18px}output{display:block;margin:14px 0;overflow-wrap:anywhere}#warning:empty{display:none}#warning{padding:14px;background:#fff1cd;color:#765306;border-radius:8px}progress{width:100%;accent-color:#146268}#events{max-height:200px;overflow:auto;font-size:.85rem;padding-left:24px}#download-result{margin-top:16px}[hidden]{display:none!important}@media(prefers-color-scheme:dark){:root{background:#122025;color:#e4eeee}section{background:#1a3036;border-color:#3c565c}.hint,footer,th{color:#b1c6ca}input[type=text],input[type=number],select{background:#12272e;border-color:#547078}th,td,.upload{border-color:#3c565c}.eyebrow{color:#7fcbce}}@media(max-width:500px){main{padding:20px 12px}section{padding:17px}.row button{flex:1}table{font-size:.82rem}.settings{grid-template-columns:1fr 1fr;gap:10px}}
 .spectrum-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:18px 0 8px}.spectrum-plot{margin:0;min-width:0}.spectrum-plot figcaption{font-size:.9rem;font-weight:600;margin-bottom:8px}.spectrum-plot canvas{display:block;width:100%;height:180px;border-radius:8px;background:#10252d}.spectrum-plot .hint{font-variant-numeric:tabular-nums;margin:6px 0;font-size:.8rem}@media(max-width:600px){.spectrum-grid{grid-template-columns:1fr}}
+.negotiation-table{font-size:.84rem;font-variant-numeric:tabular-nums}.negotiation-table th,.negotiation-table td{padding:9px 6px;white-space:nowrap;overflow-wrap:normal}.negotiation-table th:first-child{position:sticky;left:0;background:#fff}.negotiation-table tbody th{color:inherit}#negotiation-details{margin-top:8px}#negotiation-result:empty{display:none}#upload-file-info{margin:4px 0 12px}@media(prefers-color-scheme:dark){.negotiation-table th:first-child{background:#1a3036}}
 
 </style>
 
@@ -34,10 +35,13 @@
 <div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
 <p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
 <output id="negotiation-result" aria-live="polite"></output>
+<div id="negotiation-details" class="table-wrap" role="region" aria-label="上传和下载协商参数" tabindex="0" hidden>
+<table class="negotiation-table"><thead><tr><th scope="col">方向</th><th scope="col">频带</th><th scope="col">FFT</th><th scope="col">调制</th><th scope="col">纠错</th><th scope="col">循环前缀</th><th scope="col">确认方式</th><th scope="col">复核</th><th scope="col">估计速率</th></tr></thead><tbody id="negotiation-rows"></tbody></table>
+</div>
 
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
-<div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file"><button id="upload" disabled>上传到服务端</button></div>
+<div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file" aria-describedby="upload-file-info"><p id="upload-file-info" class="hint" aria-live="polite" hidden></p><button id="upload" disabled>上传到服务端</button></div>
 
 </section>
 <section id="simplex-panel" hidden><h2>单工传输</h2>
@@ -59,8 +63,8 @@
 <label>调制方式<select id="mode"><option value="0">BPSK</option><option value="2" selected>QPSK</option><option value="4">16-QAM</option><option value="5">64-QAM</option><option value="6">256-QAM</option><option value="7">1024-QAM</option><option value="8">4096-QAM</option></select></label>
 <label>纠错码率<select id="fec"><option value="0">1/2</option><option value="1">2/3</option><option value="2">3/4</option><option value="3">5/6</option></select></label>
 <label id="window-label">发送窗口（块）<select id="window"><option>4</option><option>8</option><option selected>16</option><option>32</option></select></label>
-</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动扩大窗口、升降调制与补发参数</span></label>
-<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应可逐步扩大到 32 块，缺包或查询超时不会缩窗。</p>
+</div><label class="check"><input id="adaptive" type="checkbox" checked><span id="adaptive-text">自动调整窗口、升降调制与补发参数</span></label>
+<p id="window-hint" class="hint">默认和自动协商从 16 块开始，可选 4、8、16、32 块；32 块最多发送 512 包，再分段查询缺包。整个窗口确认完整后才继续。开启自动适应后，连续两个窗口首发缺包率小于 5% 时升一档，大于 15% 时降一档；5%–15%（含边界）保持不变并重新计数。</p>
 <p class="hint">16-QAM、64-QAM、256-QAM、1024-QAM 和 4096-QAM 随阶数提高更依赖信号质量。半双工和全双工可先自动协商；开启自动适应后，持续高丢包会降低后续新包的调制阶数；连续低丢包时逐级升回初始档位。补发包仍逐级使用更稳健的参数，最近状态显示升降档原因。</p>
 <output id="profile-summary"></output><p class="hint">频率按 Hz 填写，请确认两台设备都能收发该频段。半双工和全双工由客户端通过固定联络信道告知服务端；单工需要两端手动匹配。</p></details><p id="simplex-settings-hint" class="hint" hidden>单工两端必须手动设置相同参数。查询窗口和自动适应不参与单工传输。</p></section>
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
@@ -1666,7 +1670,7 @@ class ReliableTransfer {
       this.node.status('自动'+(direction>0?'降档':'升档')+'：后续新包 '+label(previous)+' → '+label(profile)+
         '；最近一组新包首发未确认率 '+(loss*100).toFixed(1)+'%。');
     });
-    this.window=session.options.window; this.clean=0; this.resent=0;
+    this.window=session.options.window; this.goodWindows=0; this.badWindows=0; this.resent=0;
     this.complete=false; this.sent=0;this.known=0;this.missing=0;
   }
   report() {
@@ -1711,16 +1715,31 @@ class ReliableTransfer {
     this.report(); return missing;
   }
   async repair(indexes, span) {
-    let targets=indexes.filter(i=>this.status[i]!==1), clean=true;
-    this.session.feedbackDelayed=false;
+    let targets=indexes.filter(i=>this.status[i]!==1), firstMissing=null;
     while (targets.length) {
       aborted(this.session.abort.signal);
       const missing=await this.query(targets,span);
-      if (!missing.length) return clean && !this.session.feedbackDelayed;
-      clean=false;
+      // Only the first valid report describes the original data train. Later
+      // reports cover repairs; lost feedback itself is not a data loss sample.
+      if(firstMissing===null)firstMissing=missing.length;
+      if (!missing.length) return firstMissing;
       await this.send(missing,true); targets=missing;
     }
-    return clean;
+    return firstMissing??0;
+  }
+  adjustWindow(missing,total) {
+    if(!this.session.options.adaptive||!total)return;
+    // Strict thresholds leave 5–15% (inclusive) neutral. Count complete send
+    // windows, including both feedback segments of a 32-block window.
+    this.goodWindows=missing*100<total*5?this.goodWindows+1:0;
+    this.badWindows=missing*100>total*15?this.badWindows+1:0;
+    const direction=this.goodWindows>=2?1:this.badWindows>=2?-1:0;
+    if(!direction)return;
+    this.goodWindows=0;this.badWindows=0;
+    const previous=this.window,index=HALF_WINDOWS.indexOf(previous);
+    this.window=HALF_WINDOWS[Math.max(0,Math.min(HALF_WINDOWS.length-1,index+direction))];
+    if(this.window!==previous)this.node.status('半双工窗口'+(direction>0?'升档':'降档')+'：'+previous+' → '+this.window+
+      ' 块；本窗口首发缺包率 '+(missing/total*100).toFixed(1)+'%。');
   }
   async run() {
     this.node.beginEstimate(this.session);
@@ -1732,18 +1751,12 @@ class ReliableTransfer {
       // A 32-block send window contains 512 packets. Keep each short feedback
       // bitmap within its 256-packet capacity and finish every part before
       // allowing any new data from the next send window.
-      let clean=true;
+      let missing=0;
       for(let at=0;at<size&&!this.complete;at+=SHORT_WINDOW_PACKETS) {
         const part=indexes.slice(at,at+SHORT_WINDOW_PACKETS);
-        const partClean=await this.repair(part,{start:offset+at,size:part.length});
-        clean=clean&&partClean;
+        missing+=await this.repair(part,{start:offset+at,size:part.length});
       }
-      if (this.session.options.adaptive) {
-        this.clean=clean ? this.clean+1 : 0;
-        // Selective repair handles loss without increasing future query overhead.
-        // Smaller manually selected windows may grow, but never shrink on loss.
-        if (this.clean>=2) { this.window=Math.min(HALF_WINDOWS.at(-1),this.window*2); this.clean=0; }
-      }
+      this.adjustWindow(missing,size);
       offset+=size;
     }
     return {complete:this.complete, unresolved:this.status.length-this.known};
@@ -2003,7 +2016,6 @@ class SoundNode {
           return response;
         }
       } finally {clearTimeout(w.timer);if(this.pollWait===w)this.pollWait=null;}
-      session.feedbackDelayed=true;
       session.estimate?.pause();this.estimate({kind:'transfer',state:'等待对端应答，暂无法估算'});
       if(!attempt)this.status('等待'+(this.role==='server'?'客户端':'服务端')+'回应，将持续重试当前窗口查询；可取消当前传输。');
       await waitMs(this.retryDelay,session.abort.signal);
@@ -3030,7 +3042,7 @@ function renderControls(){
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
   $('half-status-hint').hidden=transmissionMode!=='half';
-  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动扩大窗口、升降调制与补发参数';
+  $('adaptive-text').textContent=transmissionMode==='full'?'自动升降调制与补发参数':'自动调整窗口、升降调制与补发参数';
   if(oneWay||transmissionMode==='full')$('window').disabled=true;
   if(oneWay)$('adaptive').disabled=true;
   $('gain').disabled=active||listening;
@@ -3050,6 +3062,9 @@ function renderControls(){
   $('tuning-depth').disabled=active;
   $('transfer-direction').disabled=active||oneWay;
   $('upload-file').disabled=active;$('upload').disabled=active||!$('upload-file').files.length;
+  const uploadFile=$('upload-file').files[0];
+  $('upload-file-info').hidden=!uploadFile;
+  $('upload-file-info').textContent=uploadFile?'文件大小：'+sizeLabel(uploadFile.size):'';
   const cancelling=Boolean(node?.active?.cancellation&&!node.active.cancellation.done);
   $('cancel').disabled=cancelling||(!node?.active&&!simplex?.active);
   $('cancel').textContent=cancelling?'正在确认取消…':'取消当前传输';
@@ -3072,6 +3087,22 @@ function getSimplex(){
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
+function showNegotiation(message,result=null){
+  $('negotiation-result').textContent=message;
+  $('negotiation-details').hidden=!result;
+  const rows=$('negotiation-rows');rows.replaceChildren();
+  if(!result)return;
+  const prefixes=['1/8','1/4','3/8','1/2','1/16','1/32'];
+  for(const direction of ['upload','download']) {
+    const measured=result[direction],settings=measured.options,spec=settings.spec;
+    const row=document.createElement('tr'),heading=document.createElement('th');
+    heading.scope='row';heading.textContent=direction==='upload'?'上传':'下载';row.append(heading);
+    for(const value of [spec.low+'–'+spec.high+' Hz',spec.fft,MODES[spec.mode].toUpperCase(),
+      FEC_LABELS[spec.fec],prefixes[spec.cp],transmissionMode==='full'?'逐包 ACK':settings.window+' 块/窗口',
+      measured.received+'/'+measured.count,measured.estimatedKbps.toFixed(2)+' kbps'])cell(row,value);
+    rows.append(row);
+  }
+}
 function emptyTable(target,text){target.replaceChildren();const row=document.createElement('tr');const td=cell(row,text);td.colSpan=3;target.append(row);}
 function saveLink(file,name){if(resultURL)URL.revokeObjectURL(resultURL);resultURL=URL.createObjectURL(file);
   const link=$('download-result');link.href=resultURL;link.download=name;link.textContent='保存文件：'+name;link.hidden=false;}
@@ -3143,18 +3174,13 @@ $('download-file').addEventListener('click',()=>action(()=>request('get',selecte
 $('upload-file').addEventListener('change',renderControls);
 $('upload').addEventListener('click',()=>action(()=>request('put',$('upload-file').files[0])));
 $('auto-negotiate').addEventListener('click',()=>action(async()=>{
-  if(busy)return;busy=true;renderControls();$('negotiation-result').textContent='正在探测，请保持两端设备位置不变…';
+  if(busy)return;busy=true;renderControls();showNegotiation('正在探测，请保持两端设备位置不变…');
   try {
     const n=await getNode(),result=await n.negotiate({thorough:$('tuning-depth').value==='thorough'});
     for(const direction of ['upload','download'])directionSettings[direction]=result[direction].options;
     showSettings(directionSettings[settingsDirection]);
-    $('negotiation-result').textContent='已分别应用：'+['upload','download'].map(direction=>{
-      const measured=result[direction],settings=measured.options;
-      return (direction==='upload'?'上传':'下载')+' '+settings.spec.low+'–'+settings.spec.high+' Hz · FFT '+settings.spec.fft+
-        ' · '+MODES[settings.spec.mode].toUpperCase()+' · 纠错 '+FEC_LABELS[settings.spec.fec]+' · 前缀 '+PREFIX_RATIOS[settings.spec.cp]+
-        (transmissionMode==='full'?' · 逐包 ACK · 复核 ':' · '+settings.window+' 块/窗口 · 复核 ')+measured.received+'/'+measured.count+' · 估计 '+measured.estimatedKbps.toFixed(2)+' kbps';
-    }).join('；')+'（非保证速率）。';
-  }catch(error){$('negotiation-result').textContent='协商未完成，保留原传输参数。';throw error;}
+    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。',result);
+  }catch(error){showNegotiation('协商未完成，保留原传输参数。');throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
@@ -3169,6 +3195,7 @@ $('transmission-mode').addEventListener('change',()=>action(async()=>{
   transmissionMode=$('transmission-mode').value;
   if(transmissionMode!=='simplex')directionSettings=duplexSettings[transmissionMode];
   showSettings(transmissionMode==='simplex'?simplexSettings:directionSettings[settingsDirection]);
+  showNegotiation('传输模式已切换，可重新自动协商。');
   if(transmissionMode==='simplex')$('data-settings').open=true;
 }));
 $('simplex-role').addEventListener('change',renderControls);
@@ -3185,13 +3212,13 @@ $('transfer-direction').addEventListener('change',()=>action(async()=>{
   try{directionSettings[settingsDirection]=options();}catch(error){$('transfer-direction').value=settingsDirection;throw error;}
   settingsDirection=$('transfer-direction').value;showSettings(directionSettings[settingsDirection]);
 }));
-for(const id of controls)$(id).addEventListener('change',()=>{summary();$('negotiation-result').textContent='参数已手动修改，可重新自动协商。';});
+for(const id of controls)$(id).addEventListener('change',()=>{summary();showNegotiation('参数已手动修改，可重新自动协商。');});
 for(const id of ['highpass-mode','highpass-frequency'])$(id).addEventListener('change',()=>action(async()=>{
   const settings=filterOptions();
   if(node)node.transport.setHighpass(settings);
   if(simplex)simplex.transport.setHighpass(settings);
   if(!node&&!simplex)showFilter(new AudioTransport({highpass:settings}).filterState());
-  $('negotiation-result').textContent='接收滤波已修改，请重新自动协商验证效果。';
+  showNegotiation('接收滤波已修改，请重新自动协商验证效果。');
 }));
 window.addEventListener('resize',()=>spectrumDisplay.draw());
 $('resume-connection').addEventListener('click',recoverActivity);
