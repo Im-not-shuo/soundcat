@@ -55,6 +55,93 @@ async function pair(t,clientOptions={},serverOptions={}){
 }
 function file(name,bytes){return {name,size:bytes.length,arrayBuffer:async()=>Uint8Array.from(bytes).buffer};}
 
+for(const op of ['put','get'])test(op+' resumes a cancelled transfer at block 3, repairs loss, and validates the whole file',async t=>{
+ const p=await pair(t),{client,server,files,a,b}=p;
+ const bytes=Uint8Array.from({length:100000},(_,i)=>i%251),source=file('resume.bin',bytes);
+ files.files.set('resume.bin',bytes);
+ const receiver=op==='put'?server:client,sending=op==='put'?a:b;
+ sending.options.dropData=index=>index>=32;
+ let ready;const receivedPrefix=new Promise(resolve=>{ready=resolve;});
+ receiver.onProgress=value=>{if(value.sent>=32)ready();};
+ const cancelled=assert.rejects(client.transact(op,options,op==='put'?source:'resume.bin'),/取消|aborted/);
+ await receivedPrefix;await client.cancel();await cancelled;
+ assert.equal(receiver.resumeStore.list()[0].nextBlock,3);
+ let lost=false;sending.options.dropData=index=>index===36&&!lost&&(lost=true);
+ sending.log=[];
+ const result=await client.transact(op,{...options,startBlock:3},op==='put'?source:'resume.bin');
+ assert.deepEqual(op==='put'?files.uploads.get('resume.bin'):Uint8Array.from(result.content),bytes);
+ const packets=sending.log.filter(item=>item.kind==='data').map(item=>item.index);
+ assert.equal(packets[0],32);assert.ok(packets.every(index=>index>=32));
+ assert.equal(packets.filter(index=>index===36).length,2);
+ assert.equal(receiver.resumeStore.list().length,0);
+});
+
+for(const op of ['put','get'])test(op+' refuses resume without a complete matching prefix and rejects out-of-range blocks',async t=>{
+ const {client,files,a,b}=await pair(t),bytes=new Uint8Array(70000),source=file('no-prefix.bin',bytes);
+ files.files.set('no-prefix.bin',bytes);
+ await assert.rejects(client.transact(op,{...options,startBlock:2},op==='put'?source:'no-prefix.bin'),/未找到匹配的未完成文件/);
+ assert.equal([...a.log,...b.log].filter(item=>item.kind==='data').length,0);
+ await assert.rejects(client.transact(op,{...options,startBlock:99},op==='put'?source:'no-prefix.bin'),/起始块超出文件范围/);
+});
+
+test('resume store survives node replacement, rejects gaps and changed content, and retains only the selected prefix',()=>{
+ const {api,context}=environment();
+ const result=vm.runInContext(`(()=>{
+   const bytes=Uint8Array.from({length:90000},(_,i)=>i%251),record=makeFileRecord('prefix.bin',bytes);
+   const info={id:7,name:'prefix.bin',size:bytes.length,count:Math.ceil(record.length/PAYLOAD),checksum:recordChecksum(record)};
+   const store=new ResumeStore(),assembler=store.open(info);
+   const feed=i=>assembler.accept({id:7,count:info.count,index:i,block:record.subarray(i*PAYLOAD,(i+1)*PAYLOAD)});
+   for(let i=0;i<31;i++)feed(i);feed(32);
+   let gap=false,changed=false;
+   try{store.open({...info,id:8},3);}catch{gap=true;}
+   feed(31);
+   try{store.open({...info,id:8,checksum:info.checksum^1},3);}catch{changed=true;}
+   const next=new SoundNode({role:'client',transport:{},resumeStore:store});
+   const resumed=next.resumeStore.open({...info,id:8},3);
+   return {gap,changed,count:resumed.transfers.get(8).blocks.size,next:store.list()[0].nextBlock};
+ })()`,context);
+ assert.deepEqual({...result},{gap:true,changed:true,count:32,next:3});
+});
+
+test('start-block validation is half-duplex only and file listings always request block 1',async t=>{
+ const {client,files,context,a}=await pair(t);files.files.set('listed.bin',Uint8Array.of(1));
+ const validate=vm.runInContext('validateTransferOptions',context);
+ for(const startBlock of [0,-1,1.5,'2',true,262146])assert.throws(()=>validate({...options,startBlock}),/起始块/);
+ assert.throws(()=>validate({...options,duplex:'full',startBlock:2}),/起始块/);
+ assert.equal(validate({...options,startBlock:1}).startBlock,undefined);
+ await client.transact('list',{...options,startBlock:3});
+ assert.equal(a.log.find(item=>item.message?.method==='HELLO').message.params.startBlock,undefined);
+});
+
+test('sender block progress uses continuous acknowledgements and does not count repairs twice',()=>{
+ const {api}=environment(),updates=[];
+ const s={info:{count:35},options,estimate:{sample(){return {};}}};
+ const sender=new api.ReliableTransfer({status(){},progress:value=>updates.push(value),estimate(){}},s);
+ sender.sent=32;sender.known=31;sender.status.fill(1,0,32);sender.status[5]=2;
+ sender.report();
+ assert.equal(updates.at(-1).completeChunks,2);
+ assert.equal(updates.at(-1).prefixPackets,5);
+ sender.resent=3;sender.report();assert.equal(updates.at(-1).completeChunks,2);
+ sender.status[5]=1;sender.known=32;sender.report();
+ assert.equal(updates.at(-1).prefixPackets,32);
+ sender.sent=35;sender.known=35;sender.status.fill(1);sender.report();
+ assert.equal(updates.at(-1).completeChunks,3);
+ assert.equal(updates.at(-1).prefixPackets,35);
+});
+
+for(const op of ['put','get'])test(op+' reports real receive blocks, initial state, and final short block',async t=>{
+ const {client,server,files}=await pair(t),sent=[],received=[];
+ const sender=op==='put'?client:server,receiver=op==='put'?server:client;
+ sender.onProgress=value=>sent.push(value);receiver.onProgress=value=>received.push(value);
+ const bytes=new Uint8Array(35000);files.files.set('blocks.bin',bytes);
+ await client.transact(op,options,op==='put'?file('blocks.bin',bytes):'blocks.bin');
+ assert.equal(sent[0].completeChunks,0);assert.equal(received[0].completeChunks,0);
+ assert.equal(sent.at(-1).direction,'send');assert.equal(received.at(-1).direction,'receive');
+ assert.equal(sent.at(-1).completeChunks,3);assert.equal(received.at(-1).completeChunks,3);
+ assert.equal(sent.at(-1).prefixPackets,35);assert.equal(received.at(-1).prefixPackets,35);
+ assert.equal(sent.at(-1).canResume,true);assert.equal(received.at(-1).canResume,true);
+});
+
 test('server remains silent until a client asks and returns complete files list',async t=>{
  const {files,client,server,b}=await pair(t);files.files.set('dir/a.txt',Uint8Array.of(1,2));files.files.set('b.txt',Uint8Array.of(3));
  assert.equal(b.log.length,0);
@@ -995,6 +1082,45 @@ test('repeated cancel joins the same handshake and force stop clears an unrespon
  await client.stop();await server.stop();await Promise.all([first,second,rejected]);
  assert.equal(statuses.some(s=>s.includes('四次挥手完成')),false);
  const before=a.log.length+b.log.length;await new Promise(resolve=>setTimeout(resolve,45));assert.equal(a.log.length+b.log.length,before);
+});
+for(const duplex of ['half','full'])test(duplex+' server force cancellation preserves listening and accepts the next request',async t=>{
+ const {client,server,files,a,b,rejected}=await cancellingTransfer(t,duplex);
+ b.options.dropMessage=m=>m.method==='ABORT';
+ const s=server.active,cancelling=server.cancel();
+ server.forceCancel();await cancelling;
+ assert.equal(server.running,true);assert.equal(b.started,true);assert.equal(server.active,null);
+ assert.equal(s.abort.signal.aborted,true);assert.equal(s.cancellation.abort.signal.aborted,true);
+ assert.equal(server.estimateValue,null);assert.equal(b.profiles.length,2);
+ await client.stop();await rejected;
+ const before=b.log.length;await new Promise(resolve=>setTimeout(resolve,45));
+ assert.equal(b.log.length,before,'force cancellation left a retry timer running');
+ // Delayed traffic from the old session must not acquire the server again.
+ const hello=a.log.find(x=>x.message?.method==='HELLO').message;
+ await server.message(hello);assert.equal(server.active,null);assert.equal(b.log.length,before);
+ b.options.dropMessage=null;
+ const received=await client.transact('get',options,'cancel.bin');
+ assert.deepEqual(Uint8Array.from(received.content),files.files.get('cancel.bin'));
+ assert.equal(server.running,true);assert.equal(b.started,true);assert.equal(server.active,null);
+});
+test('server force cancellation retains received prefix for a later resumed upload',async t=>{
+ const {client,server,files,a,b}=await pair(t);
+ const bytes=Uint8Array.from({length:100000},(_,i)=>i%251),source=file('forced-resume.bin',bytes);
+ let ready;const prefix=new Promise(resolve=>{ready=resolve;});
+ server.onProgress=p=>{if(p.sent>=32)ready();};a.options.dropData=i=>i>=32;
+ const rejected=assert.rejects(client.transact('put',options,source),/取消|aborted/);
+ await prefix;
+ // The server is the responder, waiting for a final ACK which never arrives.
+ a.options.dropMessage=m=>m.method==='ABORT_ACK';
+ const cancellation=client.cancel();
+ for(let i=0;i<100&&!server.active?.cancellation;i++)await new Promise(resolve=>setTimeout(resolve,1));
+ assert.ok(server.active?.cancellation);
+ server.forceCancel();await client.stop();await Promise.all([cancellation,rejected]);
+ assert.equal(server.resumeStore.list()[0].nextBlock,3);
+ assert.equal(server.running,true);assert.equal(b.started,true);
+ a.options.dropData=null;a.options.dropMessage=null;a.log=[];
+ await client.transact('put',{...options,startBlock:3},source);
+ assert.equal(a.log.find(x=>x.kind==='data').index,32);
+ assert.deepEqual(files.uploads.get(source.name),bytes);assert.equal(server.resumeStore.list().length,0);
 });
 for(const side of ['client','server'])test(side+' cancellation handshake survives actual waveform encoding',async t=>{
  const {client,server,rejected}=await cancellingTransfer(t,'full','put',true);

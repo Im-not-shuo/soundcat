@@ -28,11 +28,16 @@
 <h2>客户端</h2><p>先让另一台设备开启服务端监听，再请求其文件列表。首次联络较慢，请等候应答。</p>
 <div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
 <p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
+<p class="hint">协商成功后自动保存本模式的上传和下载参数，下次打开此网站时恢复，可直接传输。设备或连接环境改变后请重新协商。</p>
 <output id="negotiation-result" aria-live="polite"></output>
 <div id="negotiation-details" class="table-wrap" role="region" aria-label="上传和下载协商参数" tabindex="0" hidden>
 <table class="negotiation-table"><thead><tr><th scope="col">方向</th><th scope="col">频带</th><th scope="col">FFT</th><th scope="col">调制</th><th scope="col">纠错</th><th scope="col">循环前缀</th><th scope="col">确认方式</th><th scope="col">复核</th><th scope="col">估计速率</th></tr></thead><tbody id="negotiation-rows"></tbody></table>
 </div>
 
+<div id="start-block-settings">
+<label>起始块（上传 / 下载）<input id="start-block" type="number" min="1" max="262145" step="1" value="1" required aria-describedby="start-block-hint"></label>
+<p id="start-block-hint" class="hint">半双工上传和下载共用此设置。填 1 表示传输完整文件，每块包含 16 包。连接状态显示包数和续传起始块；续传块号按连续收到或确认完整的数据计算，不能直接用累计包数推算。从后续块开始时，接收端必须保留之前的完整数据，且源文件未改变。文件列表始终从第 1 块开始传输。</p>
+</div>
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
 <div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file" aria-describedby="upload-file-info"><p id="upload-file-info" class="hint" aria-live="polite" hidden></p><button id="upload" disabled>上传到服务端</button></div>
@@ -64,9 +69,11 @@
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="input-device-settings"><div class="row">
 <label>音频输入设备<select id="input-device"><option value="">系统默认输入</option></select></label>
+<label>采集模式<select id="capture-mode"><option value="data">数据采集（默认）</option><option value="voice">语音采集（实验）</option></select></label>
 <button id="refresh-input-devices">检测输入设备</button></div>
 <p id="input-device-status" class="hint">尚未开启输入。外接声卡或耳机请先检测并选择对应设备。</p>
-<p class="hint">检测会申请麦克风权限，列出浏览器可用的输入。监听期间不能切换；下方显示浏览器实际报告的设备和采集设置。</p></div>
+<p class="hint">检测会申请麦克风权限，列出浏览器可用的输入。监听期间不能切换；下方显示浏览器实际报告的设备和采集设置。</p>
+<p class="hint">数据采集请求关闭语音处理。安卓选中 USB 后仍收到内置麦克风时，可停止监听后尝试语音采集；该模式请求回声消除，其余处理由浏览器决定，可能削弱数据声。网页无法直接指定系统录音源，请用对端信号和输入频谱核对。</p></div>
 <div id="highpass-settings"><div class="row">
 <label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="manual">手动设置截止频率</option></select></label>
 <label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
@@ -78,6 +85,7 @@
 <button id="resume-connection" hidden>恢复音频 / 重试常亮</button>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
 <output id="time-estimate" hidden></output>
+<p id="resume-status" class="hint" aria-live="polite" hidden></p>
 <div class="spectrum-grid">
 <figure class="spectrum-plot"><figcaption>输入频谱 · 浏览器输入（高通前）</figcaption>
 <canvas id="input-spectrum" width="720" height="360" role="img" aria-label="麦克风实时频谱，横轴为频率，纵轴为 dBFS">麦克风实时频谱</canvas>
@@ -90,6 +98,6 @@
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <p id="full-status-hint" class="hint" hidden>两端均选择全双工，并使用双向互不干扰的硬件。协商测试同时收发；列表、上传和下载边发数据边收逐包 ACK，超时仅补发未确认包。全双工不使用查询窗口；可随时取消。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
-<button id="cancel" disabled>取消当前传输</button><button id="force-stop" hidden>强制停止（不等待对端）</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
+<button id="cancel" disabled>取消当前传输</button><button id="force-stop" hidden>强制停止本次传输（不等待对端）</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
 <footer>已解除 8 MiB 限制；文件需小于 4 GiB，实际可传大小取决于浏览器内存。接收完成后请及时保存并移除不再需要的文件。麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
 </main></body></html>

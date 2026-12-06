@@ -75,6 +75,10 @@ node tools/serve.mjs
 
 服务端保持监听，客户端点击“自动协商传输参数”。探测和反馈全部通过声音进行，不使用网络传输测量结果，也不会把测试包加入文件列表。默认使用快速协商，也可选择耗时较长的细致协商；取消或失败时保留客户端原有参数。
 
+每次快速或细致协商成功后，客户端会将本模式最新的上传、下载参数保存到当前网站的浏览器本地存储（`localStorage`）。半双工和全双工分别保存；重新打开页面时恢复最近一次成功协商的模式及其双向参数，切换模式也可使用该模式保存的参数，可直接传输，无需每次重新协商。保存内容包含频带、FFT、循环前缀、调制、纠错、自动适应开关及半双工窗口；手动修改、失败和取消不会覆盖上次成功记录。设备选择、高通和播放音量仍按本机页面设置控制。
+
+缓存仅对同一浏览器、同一网站有效；清除网站数据后需重新协商。缓存版本、协议版本或参数校验不通过时忽略对应记录；浏览器禁止存储或空间不足时，本次协商参数仍可使用，并提示无法保存。恢复参数不会自动申请麦克风或开始传输。更换设备、对端、连接方式或声学环境后应重新协商。
+
 快速协商只使用 **9 组常用参数**，按预计有效速率排序，覆盖高速宽带 QAM 到低频窄带 BPSK。表中的上限 M 为两端设备共同允许的最高频率（最多 22 kHz）：
 
 | 调制 | 频带（Hz） | FFT | 循环前缀 | 纠错码率 |
@@ -131,15 +135,21 @@ node tools/serve.mjs
 
 使用 USB 声卡或外接麦克风时，先停止监听，在“连接状态”中点击“检测输入设备”并允许麦克风权限，再从“音频输入设备”选择对应设备。检测只临时打开输入以获取设备列表，结束后立即释放；正式监听时按所选设备 ID 明确请求该输入。所选设备不可用时会报错，不自动改用内置麦克风。切换半双工、全双工或单工接收均沿用本机选择；单工发送不申请输入权限。
 
-开始监听后，页面和最近状态会显示浏览器报告的设备名称、采集及音频处理采样率，以及回声消除、降噪和自动增益状态。未报告的值不会当作“已关闭”。USB 拔出后刷新设备列表会保留此前选择并提示当前未列出，需手动重新选择。
+开始监听后，页面和最近状态会显示浏览器报告的设备名称、采集及音频处理采样率、声道数、轨道供样状态，以及回声消除、降噪和自动增益状态。未报告的值不会当作“已关闭”。轨道暂停供样和恢复时会更新状态；“未报告暂停”不代表物理输入正确或有有效信号。USB 拔出后刷新设备列表会保留此前选择并提示当前未列出，需手动重新选择。
 
 网页输入是浏览器实际提供的音频，可能受系统路由及处理影响；设备名称也不能证明驱动实际接通了该物理输入。Chromium 曾修复过安卓关闭回声消除时仍使用内置麦克风的路由问题（[修复记录](https://chromium.googlesource.com/chromium/src/media/+/d6174190fde00389d9ad2f4217deafc4fdee7296)）。若 USB 未出现在列表，或选中后仍采集内置麦克风，应核查浏览器版本和系统 USB 音频路由；网页不能绕过浏览器或驱动的限制。
+
+采集和传输全部在网页内运行，无需原生程序。“采集模式”默认使用**数据采集**，请求关闭回声消除、降噪与自动增益。安卓选择 USB 后仍采集内置麦克风时，可停止监听并尝试**语音采集（实验）**，再重新监听。该模式请求 `echoCancellation: true`，不指定降噪、增益、声道数，由浏览器决定其余采集设置；与先前同时强制关闭降噪和增益的兼容采集不同。检测设备也使用当前模式，单工接收、半双工和全双工均支持。
+
+语音采集只是浏览器约束请求，不等同于直接选择安卓 `VOICE_COMMUNICATION`，也不能保证 USB 路由成功。网页显示请求模式和浏览器实际报告的处理设置；语音处理可能削弱调制信号，能否传输仍需真机验证。让对端发送信号后核对输入频谱，设备名称正确并不证明物理来源正确。所选设备请求失败或浏览器报告另一个具体设备时，不自动改用默认输入。
 
 ## 实时频谱
 
 “连接状态”中同时显示输入与输出频谱，开始监听或播放后自动刷新，停止后清空。输入青线观察浏览器交给网页的信号，可能已经过系统处理；开启高通后叠加紫色滤波后信号，半双工播放时仍可查看输入频谱。输出观察应用调整播放音量后的数字信号。两图幅度不必相同，可核对信号出现时间及主要频段。单工发送只开启输出，不申请麦克风权限。
 
 横轴为频率（kHz），上限随音频上下文采样率变化，最高显示 24 kHz；纵轴为 −100 至 0 dBFS，同时显示峰值频率和电平。dBFS 不是声压级，输出图也不是扬声器的实际声学测量。频谱以每秒最多 20 次刷新，后台页面暂停绘制，分析器独立于协议解码。
+
+浏览器返回多声道时，频谱和解码均按 Web Audio 规则混合为单声道，双声道为 `(L + R) / 2`；解码器不再只取第一声道。网页频谱使用 4096 点 Blackman 窗和时间平滑，与早期测试 App 的 2048 点 Hann 窗及幅度归一化不同，幅度和曲线细节不能直接比较。若握手期间只有整个底噪一起升降，仍需结合采集设置及对端信号判断输入来源和语音处理的影响。
 
 ## 预计剩余时间
 
@@ -187,7 +197,7 @@ node tools/serve.mjs
 
 请求丢失时持续重试相同请求编号；第二步丢失时，第三步也证明取消请求已被接受。第三步或第四步丢失时重发通知和确认，重试不重新发送文件或试包。双方同时取消时分别完成各自的握手；旧会话的迟到消息不会停止新会话。取消状态始终与成功完成区分，迟到的文件处理结果不会把取消改为成功，已完整接收的文件也不会因取消被删除。最近状态显示取消四次挥手 1/4 至 4/4。
 
-取消期间显示“正在确认取消”，并继续监听。若链路永久断开，可点击单独的“强制停止（不等待对端）”；这只停止本机，不表示对端已确认关闭。服务端“停止服务”、页面退出或音频故障同样会立即停止本机，不能保证完成握手。单工没有应答链路，仍直接停止播放或接收。两端都需要更新页面后使用新的取消协议。
+取消期间显示“正在确认取消”，并继续监听。若链路永久断开，可点击单独的“强制停止本次传输（不等待对端）”：服务端立即释放当前会话、停止本次发送及握手重试，并继续静默监听新的请求；接收端已保留的续传数据不会被清除。客户端仍会关闭本次请求使用的音频连接。强制停止不表示对端已确认关闭。服务端“停止服务”、页面退出或音频故障会关闭监听，不能保证完成握手。单工没有应答链路，仍直接停止播放或接收。两端都需要更新页面后使用新的取消协议。
 
 通信双方需要同时更新到协议 v14，并选择相同双工模式；模式不匹配会在准备阶段拒绝。自定义数据帧的包编号及总包数扩为 24 位；短反馈帧同步扩展起始包编号及总包数，单帧位图仍最多覆盖 256 包，32 块窗口使用分段查询。探测请求及成功应答使用 64 字节二进制帧，携带完整会话标识、请求标识、参数和 CRC；四次关闭消息也使用 64 字节帧；错误详情与其他文件会话消息保留 192 字节 JSON 帧（按需分片）。半双工缺包位图及全双工 ACK/REJECT 均用 64 字节帧，文件和探测数据使用 1044 字节帧（16 字节包头、1024 字节有效载荷、4 字节 CRC）；联络频段为 2–8 kHz。自定义数据帧使用新的 SCT5 标识，单工收发也需要两端更新。旧版不能参加此次协商；旧 WAV 数据帧及完整控制帧保留原有长度。单文件页面已恢复单工发送和接收入口。
 
@@ -219,3 +229,27 @@ npm test
 窗口专项测试覆盖 4/8/16/32 块设置校验、连续两窗口 5%/15% 阈值和边界、逐档升降与 4/32 块上下限、补发及反馈丢失不重复计数、512 包发送后的分段反馈、两个区段缺包及反馈丢失时不越过窗口，以及 32 块窗口的实际波形传输和估时。
 
 包大小专项测试覆盖 1024 字节分包边界、最长文件名、半双工与全双工上传下载、旧 512 字节 WAV 帧重组，以及超长载荷和旧自定义帧标识的拒绝。
+
+## Python CLI server
+
+Run `python scserver/soundcat_server.py` for a silent background half-duplex
+server on Windows or Linux. Add `-v` for the foreground dashboard, or `--stop`
+to stop the running server before switching modes. You can also enter
+`scserver/` and run `python soundcat_server.py` directly. Background failures
+are recorded in `scserver/soundcat_server.log`.
+The implementation uses Python's standard library and NumPy, shares files from
+`scserver/out/`, and saves verified received files in `scserver/in/`. Use `--config` to configure
+simplex parameters and `--simplex [FEEDBACK]` to send or repair a transfer.
+All server code is contained in `scserver/soundcat_server.py`; copying that one
+script is sufficient to deploy it with NumPy installed. Data and settings are
+stored beside the script, including when it is moved to another directory.
+See [PYTHON_SERVER.md](PYTHON_SERVER.md) for installation, audio setup, and usage.
+
+Half-duplex clients can set one **起始块（上传 / 下载）** input
+(1-based) to resume an interrupted transfer with either the browser or Python
+server. The receiving browser must remain open to retain its prefix; Python
+retains upload checkpoints in `scserver/in/.soundcat-partials/` across restarts. Missing
+prefixes or mismatched files are rejected, and completion still requires the
+original whole-file checksum. File listings always start at block 1.
+Connection status shows received packets, or sent and confirmed packets, and a
+safe resume block based on the continuous received or confirmed prefix.

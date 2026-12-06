@@ -1,7 +1,15 @@
 'use strict';
-function inputConstraints(deviceId='') {
-  return {audio:{channelCount:{ideal:1},
-    echoCancellation:false,noiseSuppression:false,autoGainControl:false,
+function validateCaptureMode(mode) {
+  if(!['data','voice'].includes(mode))throw new Error('采集模式无效。');
+  return mode;
+}
+function inputConstraints(deviceId='',captureMode='data') {
+  validateCaptureMode(captureMode);
+  // Voice capture leaves the rest of the browser's speech preset intact.
+  // This is a preference, not access to Android's native AudioSource API.
+  const processing=captureMode==='voice'?{echoCancellation:true}:
+    {channelCount:{ideal:1},echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+  return {audio:{...processing,
     ...(deviceId?{deviceId:{exact:deviceId}}:{})}};
 }
 function inputDescription(state) {
@@ -9,8 +17,11 @@ function inputDescription(state) {
   const flag=value=>value===false?'关闭':value===true?'开启':typeof value==='string'?value:'未报告';
   return '浏览器报告输入：'+(state.label||'未提供设备名称')+
     ' · 采集 '+hz(state.sampleRate)+' · 音频处理 '+hz(state.contextRate)+
+    ' · 声道 '+(Number.isInteger(state.channelCount)&&state.channelCount>0?state.channelCount:'未报告')+
+    ' · 轨道供样 '+(state.readyState==='ended'?'已结束':state.enabled===false?'已禁用':state.muted===true?'暂停':state.muted===false?'未报告暂停':'未报告')+
     ' · 回声消除 '+flag(state.echoCancellation)+' · 降噪 '+flag(state.noiseSuppression)+
-    ' · 自动增益 '+flag(state.autoGainControl);
+    ' · 自动增益 '+flag(state.autoGainControl)+
+    (state.captureMode==='voice'?' · 请求：语音采集（实验）；不代表已切换系统录音源':'');
 }
 function validateHighpass(value={mode:'off',frequency:300}) {
   if(!value||!['off','manual'].includes(value.mode)||
@@ -29,8 +40,9 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',onInput=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',captureMode='data',onInput=()=>{}}={}) {
     this.inputDeviceId=inputDeviceId;this.onInput=onInput;
+    this.captureMode=validateCaptureMode(captureMode);
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
@@ -51,10 +63,15 @@ class AudioTransport {
     if(this.stream)throw new Error('请先停止监听，再切换输入设备。');
     this.inputDeviceId=deviceId;
   }
+  setCaptureMode(mode) {
+    if(this.stream)throw new Error('请先停止监听，再切换采集模式。');
+    this.captureMode=validateCaptureMode(mode);
+  }
   inputState() {
     const track=this.stream?.getAudioTracks()[0];
     if(!track)return null;
-    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate};
+    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate,captureMode:this.captureMode,
+      muted:track.muted,enabled:track.enabled,readyState:track.readyState};
   }
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
@@ -126,7 +143,7 @@ class AudioTransport {
     // Called directly from the user's start/request click to unlock Safari audio.
     const resumed=this.context.resume();
     try {
-      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId));
+      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId,this.captureMode));
       await resumed;
       const actualDevice=this.stream.getAudioTracks()[0]?.getSettings?.().deviceId;
       if(this.inputDeviceId&&!['default','communications'].includes(this.inputDeviceId)&&actualDevice&&actualDevice!==this.inputDeviceId)
@@ -142,7 +159,11 @@ class AudioTransport {
       if(ctx.audioWorklet){
         const url=URL.createObjectURL(new Blob([CAPTURE_WORKLET],{type:'text/javascript'}));
         try {
-          await ctx.audioWorklet.addModule(url);this.processor=new AudioWorkletNode(ctx,'sound-capture');
+          await ctx.audioWorklet.addModule(url);
+          // Match the analyser's mono down-mix and the ScriptProcessor fallback.
+          // Otherwise a stereo stream is plotted as L+R but decoded as L only.
+          this.processor=new AudioWorkletNode(ctx,'sound-capture',{
+            channelCount:1,channelCountMode:'explicit',channelInterpretation:'speakers'});
           this.processor.port.onmessage=event=>receive(event.data);
         }catch{}finally{URL.revokeObjectURL(url);}
       }
@@ -159,7 +180,12 @@ class AudioTransport {
       this.startSpectrum();
       this.updateHighpass();
       this.onInput(this.inputState());
-      this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
+      const track=this.stream.getAudioTracks()[0];
+      const current=()=>this.stream?.getAudioTracks()[0]===track;
+      for(const event of ['mute','unmute'])track.addEventListener(event,()=>{if(current())this.onInput(this.inputState());});
+      track.addEventListener('ended',()=>{if(current()){
+        this.onInput(this.inputState());this.onError(new Error('麦克风已断开，请重新开启。'));
+      }});
     } catch(error){await this.stop();throw error;}
   }
   enqueue(action,signal) {

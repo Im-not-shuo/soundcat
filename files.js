@@ -76,7 +76,7 @@ async function prepareFile(file,name=file?.name,signal,onProgress=()=>{}) {
   const encoded=new TextEncoder().encode(name),header=new Uint8Array(FILE_HEADER+encoded.length),fields=view(header);
   fields.setUint16(0,encoded.length,true);fields.setUint32(2,file.size,true);fields.setUint32(6,checksum,true);header.set(encoded,FILE_HEADER);
   const blob=new Blob([header,file]);let cache=null,cacheStart=-1;
-  return {length:blob.size,id:transferId(header),async readBlock(index){
+  return {length:blob.size,id:transferId(header),checksum,async readBlock(index){
     aborted(signal);const start=index*PAYLOAD,windowStart=Math.floor(start/(256*PAYLOAD))*256*PAYLOAD;
     if(cacheStart!==windowStart){cache=new Uint8Array(await blob.slice(windowStart,windowStart+256*PAYLOAD).arrayBuffer());cacheStart=windowStart;}
     aborted(signal);return cache.subarray(start-cacheStart,start-cacheStart+PAYLOAD);
@@ -84,4 +84,47 @@ async function prepareFile(file,name=file?.name,signal,onProgress=()=>{}) {
 }
 async function readRecordBlock(record,index) {
   return record.readBlock?record.readBlock(index):record.subarray(index*PAYLOAD,(index+1)*PAYLOAD);
+}
+
+function recordChecksum(record) { return record.checksum ?? view(record).getUint32(6,true); }
+function resumeKey(info) {
+  if(!Number.isInteger(info.checksum)||info.checksum<0||info.checksum>0xffffffff)
+    throw new Error('断点续传需要文件校验值。请更新对端程序后从第 1 块重新传输。');
+  return JSON.stringify([info.name,info.size,info.count,info.checksum]);
+}
+// Retain incomplete half-duplex receipts across node replacement on this page.
+// A page reload clears these bounded, in-memory checkpoints.
+class ResumeStore {
+  constructor(){this.entries=new Map();}
+  open(info,startBlock=1) {
+    const offset=resumeOffset(startBlock,info.count),assembler=new FileAssembler();
+    if(info.checksum===undefined&&offset===0)return assembler;
+    const key=resumeKey(info),previous=this.entries.get(key);
+    if(offset) {
+      if(!previous)throw new Error('未找到匹配的未完成文件。请保持接收页面打开，或从第 1 块重新传输。');
+      for(let i=0;i<offset;i++)if(previous.transfer.blocks.get(i)?.length!==PAYLOAD)
+        throw new Error('起始块之前的数据缺失或不完整，请按提示选择更早的续传块。');
+      const header=previous.transfer.blocks.get(0),fields=view(header),nameLength=fields.getUint16(0,true);
+      if(fields.getUint32(2,true)!==info.size||fields.getUint32(6,true)!==info.checksum||
+        new TextDecoder('utf-8',{fatal:true}).decode(header.subarray(FILE_HEADER,FILE_HEADER+nameLength))!==info.name)
+        throw new Error('已保留的数据与当前文件不匹配，请从第 1 块重新传输。');
+    }
+    const transfer={blocks:new Map(),count:info.count,payload:PAYLOAD,
+      chunkPackets:new Uint8Array(Math.ceil(info.count/PACKETS_PER_CHUNK)),completeChunks:offset/PACKETS_PER_CHUNK,prefixPackets:offset};
+    for(let i=0;i<offset;i++)transfer.blocks.set(i,previous.transfer.blocks.get(i));
+    transfer.chunkPackets.fill(PACKETS_PER_CHUNK,0,offset/PACKETS_PER_CHUNK);
+    assembler.transfers.set(info.id,transfer);
+    this.entries.delete(key);
+    while(this.entries.size>=4)this.entries.delete(this.entries.keys().next().value);
+    this.entries.set(key,{info:{...info},transfer});
+    return assembler;
+  }
+  forget(info){if(info?.checksum!==undefined)this.entries.delete(resumeKey(info));}
+  list() {
+    return Array.from(this.entries.values(),({info,transfer})=>{
+      const prefix=transfer.prefixPackets??0;
+      return {name:info.name,received:transfer.blocks.size,total:info.count,completeChunks:transfer.completeChunks,
+        nextBlock:Math.min(Math.ceil(info.count/PACKETS_PER_CHUNK),Math.floor(prefix/PACKETS_PER_CHUNK)+1)};
+    });
+  }
 }

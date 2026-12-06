@@ -122,25 +122,28 @@ test('simplex playback spectrum starts without microphone access',async()=>{
  await audio.stop();assert.equal(events.at(-1),null);
 });
 
-function inputDeviceSetup({actualDevice='usb-input',settings={},fail=false}={}) {
- const requests=[],reports=[];let stopped=0,closed=0;
+function inputDeviceSetup({actualDevice='usb-input',settings={},fail=false,worklet=false}={}) {
+ const requests=[],reports=[],workletOptions=[],listeners={};let stopped=0,closed=0;
  const node=()=>({connect(target){return target;},disconnect(){}});
  const track={label:'USB Audio',getSettings:()=>({deviceId:actualDevice,sampleRate:48000,channelCount:1,
-  echoCancellation:false,noiseSuppression:false,autoGainControl:false,...settings}),addEventListener(){},stop(){stopped++;}};
+  echoCancellation:false,noiseSuppression:false,autoGainControl:false,...settings}),muted:false,enabled:true,readyState:'live',
+  addEventListener(event,listener){listeners[event]=listener;},stop(){stopped++;}};
  class Context {
-  constructor(){this.sampleRate=44100;this.currentTime=0;this.state='running';this.destination=node();}
+  constructor(){this.sampleRate=44100;this.currentTime=0;this.state='running';this.destination=node();
+   if(worklet)this.audioWorklet={async addModule(){}};}
   async resume(){}async close(){closed++;this.state='closed';}
   createMediaStreamSource(){return node();}createGain(){return {...node(),gain:{value:0}};}
   createScriptProcessor(){return node();}
  }
- const context=vm.createContext({RATE:48000,window:{AudioContext:Context},navigator:{mediaDevices:{async getUserMedia(constraints){
+ const context=vm.createContext({RATE:48000,Blob,URL,AudioWorkletNode:class{constructor(_ctx,_name,options){workletOptions.push(options);return {...node(),port:{}};}},
+ window:{AudioContext:Context},navigator:{mediaDevices:{async getUserMedia(constraints){
   requests.push(constraints);if(fail)throw new Error('requested input unavailable');
   return {getAudioTracks:()=>[track],getTracks:()=>[track]};
  }}},Receiver:class{},Resampler:class{},aborted(){}});
  vm.runInContext(fs.readFileSync(path.join(__dirname,'../audio.js'),'utf8'),context);
  const api=vm.runInContext('({AudioTransport,inputDescription})',context);
  const audio=new api.AudioTransport({inputDeviceId:'usb-input',onInput:state=>reports.push(state)});
- return {api,audio,requests,reports,stopped:()=>stopped,closed:()=>closed};
+ return {api,audio,requests,reports,track,listeners,workletOptions,stopped:()=>stopped,closed:()=>closed};
 }
 
 test('selected USB input is requested exactly and actual capture settings are reported',async()=>{
@@ -171,4 +174,43 @@ test('a browser reporting a different concrete input is stopped instead of silen
 test('system default aliases may resolve to a concrete device ID',async()=>{
  const {audio,reports}=inputDeviceSetup();audio.setInputDevice('default');
  await audio.start(()=>{});assert.equal(reports[0].deviceId,'usb-input');await audio.stop();
+});
+
+test('voice capture preserves exact USB selection and reports settings without claiming a native route',async()=>{
+ const {api,audio,requests,reports}=inputDeviceSetup({settings:{echoCancellation:false,noiseSuppression:undefined,autoGainControl:undefined}});
+ audio.setCaptureMode('voice');await audio.start(()=>{});
+ assert.deepEqual(JSON.parse(JSON.stringify(requests[0])),{audio:{echoCancellation:true,deviceId:{exact:'usb-input'}}});
+ assert.match(api.inputDescription(reports[0]),/回声消除 关闭 · 降噪 未报告 · 自动增益 未报告/);
+ assert.match(api.inputDescription(reports[0]),/请求：语音采集（实验）；不代表已切换系统录音源/);
+ assert.throws(()=>audio.setCaptureMode('data'),/停止监听/);
+ await audio.stop();audio.setCaptureMode('data');await audio.start(()=>{});
+ assert.equal(requests[1].audio.echoCancellation,false);assert.equal(requests[1].audio.noiseSuppression,false);
+ assert.equal(requests[1].audio.autoGainControl,false);assert.equal(reports.at(-1).captureMode,'data');
+ await audio.stop();
+});
+
+test('voice capture does not fall back to a different input when unavailable or misrouted',async()=>{
+ for(const options of [{fail:true},{actualDevice:'phone-mic'}]){
+  const {audio,requests,closed}=inputDeviceSetup(options);audio.setCaptureMode('voice');
+  await assert.rejects(audio.start(()=>{}));assert.equal(requests.length,1);
+  assert.equal(requests[0].audio.deviceId.exact,'usb-input');assert.equal(closed(),1);assert.equal(audio.stream,null);
+ }
+});
+
+test('stereo voice capture explicitly mixes worklet input to mono like its spectrum',async()=>{
+ const {api,audio,reports,workletOptions}=inputDeviceSetup({worklet:true,settings:{channelCount:2}});
+ audio.setCaptureMode('voice');await audio.start(()=>{});
+ assert.ok(audio.processor.port,'must exercise the worklet rather than its fallback');
+ assert.deepEqual(JSON.parse(JSON.stringify(workletOptions)),[{channelCount:1,channelCountMode:'explicit',channelInterpretation:'speakers'}]);
+ assert.match(api.inputDescription(reports[0]),/声道 2/);await audio.stop();
+});
+
+test('capture diagnostics follow muted and ended tracks and ignore events after stop',async()=>{
+ const {api,audio,reports,track,listeners}=inputDeviceSetup();const errors=[];audio.onError=e=>errors.push(e);
+ await audio.start(()=>{});assert.match(api.inputDescription(reports.at(-1)),/轨道供样 未报告暂停/);
+ track.muted=true;listeners.mute();assert.match(api.inputDescription(reports.at(-1)),/轨道供样 暂停/);
+ track.muted=false;listeners.unmute();assert.match(api.inputDescription(reports.at(-1)),/轨道供样 未报告暂停/);
+ track.readyState='ended';listeners.ended();assert.match(api.inputDescription(reports.at(-1)),/轨道供样 已结束/);
+ assert.equal(errors.length,1);await audio.stop();const count=reports.length;
+ listeners.mute();listeners.unmute();listeners.ended();assert.equal(reports.length,count);assert.equal(errors.length,1);
 });

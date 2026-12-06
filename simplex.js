@@ -24,7 +24,8 @@ class SimplexNode {
       const s=this.active;
       if(s.fileId!==packet.id){s.fileId=packet.id;s.estimate=new TransferEstimate(result.total,s.spec,4,{simplex:true});}
       this.onEstimate(s.estimate.sample(result.received));
-      this.onProgress({phase:'单工接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
+      this.onProgress({phase:'单工接收',direction:'receive',sent:result.received,total:result.total,confirmed:result.received,resent:0,
+        completeChunks:result.completeChunks});
       if(result.content) {
         this.onEstimate({kind:'transfer',state:'已完成接收并校验'});
         this.onFeedback('');this.onFile(result);

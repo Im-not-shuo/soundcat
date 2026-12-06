@@ -77,3 +77,13 @@ test('32-block ETA budgets two short feedback sections for each full send window
  assert.ok(make(32).sample(0).seconds<make(8).sample(0).seconds);
  assert.equal(make(32).sample(512,{confirmed:512}).seconds,make(16).sample(512,{confirmed:512}).seconds);
 });
+
+test('resume ETA counts the retained prefix as complete without counting it as fresh throughput',()=>{
+ const api=setup();let now=0;
+ const model=new api.TransferEstimate(100,spec,4,{initial:80,now:()=>now});
+ const fresh=new api.TransferEstimate(20,spec,4,{now:()=>0});
+ assert.equal(model.sample(80,{confirmed:80}).seconds,fresh.sample(0).seconds);
+ now=1000000;
+ assert.equal(model.sample(81,{confirmed:81}).seconds,19000);
+ assert.equal(model.sample(100,{confirmed:100}).seconds,0);
+});

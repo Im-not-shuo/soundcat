@@ -34,11 +34,16 @@
 <h2>客户端</h2><p>先让另一台设备开启服务端监听，再请求其文件列表。首次联络较慢，请等候应答。</p>
 <div class="row"><label>协商方式<select id="tuning-depth"><option value="quick">快速协商（推荐）</option><option value="thorough">细致协商（耗时较长）</option></select></label><button id="auto-negotiate">自动协商传输参数</button></div>
 <p class="hint">快速协商优先测试常用组合，分别确认上传和下载参数；已确认的方向不再重复探测。细致协商搜索更多组合。两端请保持静止、页面在前台；可随时取消。频率上限为 22 kHz。</p>
+<p class="hint">协商成功后自动保存本模式的上传和下载参数，下次打开此网站时恢复，可直接传输。设备或连接环境改变后请重新协商。</p>
 <output id="negotiation-result" aria-live="polite"></output>
 <div id="negotiation-details" class="table-wrap" role="region" aria-label="上传和下载协商参数" tabindex="0" hidden>
 <table class="negotiation-table"><thead><tr><th scope="col">方向</th><th scope="col">频带</th><th scope="col">FFT</th><th scope="col">调制</th><th scope="col">纠错</th><th scope="col">循环前缀</th><th scope="col">确认方式</th><th scope="col">复核</th><th scope="col">估计速率</th></tr></thead><tbody id="negotiation-rows"></tbody></table>
 </div>
 
+<div id="start-block-settings">
+<label>起始块（上传 / 下载）<input id="start-block" type="number" min="1" max="262145" step="1" value="1" required aria-describedby="start-block-hint"></label>
+<p id="start-block-hint" class="hint">半双工上传和下载共用此设置。填 1 表示传输完整文件，每块包含 16 包。连接状态显示包数和续传起始块；续传块号按连续收到或确认完整的数据计算，不能直接用累计包数推算。从后续块开始时，接收端必须保留之前的完整数据，且源文件未改变。文件列表始终从第 1 块开始传输。</p>
+</div>
 <div class="row"><button id="list-files">获取服务端文件列表</button><button id="download-file" disabled>下载选中文件</button></div>
 <div class="table-wrap"><table><thead><tr><th>选择</th><th>服务端文件</th><th>大小</th></tr></thead><tbody id="remote-files"><tr><td colspan="3">尚未获取列表</td></tr></tbody></table></div>
 <div class="upload"><label for="upload-file">从本设备选择要上传的文件</label><input id="upload-file" type="file" aria-describedby="upload-file-info"><p id="upload-file-info" class="hint" aria-live="polite" hidden></p><button id="upload" disabled>上传到服务端</button></div>
@@ -70,9 +75,11 @@
 <section><h2>连接状态</h2><label>本机播放音量<select id="gain"><option value="0.55">55%</option><option value="0.77" selected>77%</option><option value="1">100%</option></select></label>
 <div id="input-device-settings"><div class="row">
 <label>音频输入设备<select id="input-device"><option value="">系统默认输入</option></select></label>
+<label>采集模式<select id="capture-mode"><option value="data">数据采集（默认）</option><option value="voice">语音采集（实验）</option></select></label>
 <button id="refresh-input-devices">检测输入设备</button></div>
 <p id="input-device-status" class="hint">尚未开启输入。外接声卡或耳机请先检测并选择对应设备。</p>
-<p class="hint">检测会申请麦克风权限，列出浏览器可用的输入。监听期间不能切换；下方显示浏览器实际报告的设备和采集设置。</p></div>
+<p class="hint">检测会申请麦克风权限，列出浏览器可用的输入。监听期间不能切换；下方显示浏览器实际报告的设备和采集设置。</p>
+<p class="hint">数据采集请求关闭语音处理。安卓选中 USB 后仍收到内置麦克风时，可停止监听后尝试语音采集；该模式请求回声消除，其余处理由浏览器决定，可能削弱数据声。网页无法直接指定系统录音源，请用对端信号和输入频谱核对。</p></div>
 <div id="highpass-settings"><div class="row">
 <label>接收高通滤波<select id="highpass-mode"><option value="off">关闭（默认）</option><option value="manual">手动设置截止频率</option></select></label>
 <label id="highpass-frequency-label" hidden>截止频率（Hz）<input id="highpass-frequency" type="number" min="10" max="2000" step="1" value="300"></label>
@@ -84,6 +91,7 @@
 <button id="resume-connection" hidden>恢复音频 / 重试常亮</button>
 <output id="status" aria-live="polite">尚未连接</output><progress id="progress" value="0" max="1"></progress><p id="progress-text" class="hint"></p>
 <output id="time-estimate" hidden></output>
+<p id="resume-status" class="hint" aria-live="polite" hidden></p>
 <div class="spectrum-grid">
 <figure class="spectrum-plot"><figcaption>输入频谱 · 浏览器输入（高通前）</figcaption>
 <canvas id="input-spectrum" width="720" height="360" role="img" aria-label="麦克风实时频谱，横轴为频率，纵轴为 dBFS">麦克风实时频谱</canvas>
@@ -96,7 +104,7 @@
 <p id="half-status-hint" class="hint">当前窗口全部确认后才继续发送。无应答时暂停数据发送并持续重试查询；连接长期中断时，可取消当前传输。</p>
 <p id="full-status-hint" class="hint" hidden>两端均选择全双工，并使用双向互不干扰的硬件。协商测试同时收发；列表、上传和下载边发数据边收逐包 ACK，超时仅补发未确认包。全双工不使用查询窗口；可随时取消。</p>
 <a id="download-result" class="button" download hidden>保存下载的文件</a>
-<button id="cancel" disabled>取消当前传输</button><button id="force-stop" hidden>强制停止（不等待对端）</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
+<button id="cancel" disabled>取消当前传输</button><button id="force-stop" hidden>强制停止本次传输（不等待对端）</button><details><summary>最近状态</summary><ol id="events"></ol></details></section>
 <footer>已解除 8 MiB 限制；文件需小于 4 GiB，实际可传大小取决于浏览器内存。接收完成后请及时保存并移除不再需要的文件。麦克风需要 HTTPS 或本机 localhost。两端直接选择文件，接收校验后手动保存；不使用浏览器缓存目录。</footer>
 </main><script>
 // Source: modem.js
@@ -961,10 +969,12 @@ class FileAssembler {
     if (!transfer.blocks.has(packet.index)) {
       transfer.blocks.set(packet.index, packet.block);
       if (++transfer.chunkPackets[chunk] === needed) transfer.completeChunks++;
+      transfer.prefixPackets??=0;
+      while(transfer.blocks.has(transfer.prefixPackets))transfer.prefixPackets++;
     }
     const result = {
       received: transfer.blocks.size, total: transfer.count,
-      completeChunks: transfer.completeChunks, chunkPackets: transfer.chunkPackets
+      completeChunks: transfer.completeChunks, chunkPackets: transfer.chunkPackets,prefixPackets:transfer.prefixPackets??0
     };
     if (result.received !== result.total) return result;
     const last = transfer.blocks.get(transfer.count - 1);
@@ -1029,6 +1039,13 @@ function chunkRanges(numbers) {
     ranges.push(first === numbers[i] ? String(first) : first + '-' + numbers[i]);
   }
   return ranges.join(',');
+}
+
+function resumeOffset(startBlock,count) {
+  const block=startBlock??1;
+  if(!Number.isInteger(block)||block<1||block>Math.ceil(count/PACKETS_PER_CHUNK))
+    throw new Error('起始块超出文件范围，块号从 1 开始。');
+  return (block-1)*PACKETS_PER_CHUNK;
 }
 
 function requestedChunks(input, transfer) {
@@ -1302,7 +1319,7 @@ async function prepareFile(file,name=file?.name,signal,onProgress=()=>{}) {
   const encoded=new TextEncoder().encode(name),header=new Uint8Array(FILE_HEADER+encoded.length),fields=view(header);
   fields.setUint16(0,encoded.length,true);fields.setUint32(2,file.size,true);fields.setUint32(6,checksum,true);header.set(encoded,FILE_HEADER);
   const blob=new Blob([header,file]);let cache=null,cacheStart=-1;
-  return {length:blob.size,id:transferId(header),async readBlock(index){
+  return {length:blob.size,id:transferId(header),checksum,async readBlock(index){
     aborted(signal);const start=index*PAYLOAD,windowStart=Math.floor(start/(256*PAYLOAD))*256*PAYLOAD;
     if(cacheStart!==windowStart){cache=new Uint8Array(await blob.slice(windowStart,windowStart+256*PAYLOAD).arrayBuffer());cacheStart=windowStart;}
     aborted(signal);return cache.subarray(start-cacheStart,start-cacheStart+PAYLOAD);
@@ -1310,6 +1327,49 @@ async function prepareFile(file,name=file?.name,signal,onProgress=()=>{}) {
 }
 async function readRecordBlock(record,index) {
   return record.readBlock?record.readBlock(index):record.subarray(index*PAYLOAD,(index+1)*PAYLOAD);
+}
+
+function recordChecksum(record) { return record.checksum ?? view(record).getUint32(6,true); }
+function resumeKey(info) {
+  if(!Number.isInteger(info.checksum)||info.checksum<0||info.checksum>0xffffffff)
+    throw new Error('断点续传需要文件校验值。请更新对端程序后从第 1 块重新传输。');
+  return JSON.stringify([info.name,info.size,info.count,info.checksum]);
+}
+// Retain incomplete half-duplex receipts across node replacement on this page.
+// A page reload clears these bounded, in-memory checkpoints.
+class ResumeStore {
+  constructor(){this.entries=new Map();}
+  open(info,startBlock=1) {
+    const offset=resumeOffset(startBlock,info.count),assembler=new FileAssembler();
+    if(info.checksum===undefined&&offset===0)return assembler;
+    const key=resumeKey(info),previous=this.entries.get(key);
+    if(offset) {
+      if(!previous)throw new Error('未找到匹配的未完成文件。请保持接收页面打开，或从第 1 块重新传输。');
+      for(let i=0;i<offset;i++)if(previous.transfer.blocks.get(i)?.length!==PAYLOAD)
+        throw new Error('起始块之前的数据缺失或不完整，请按提示选择更早的续传块。');
+      const header=previous.transfer.blocks.get(0),fields=view(header),nameLength=fields.getUint16(0,true);
+      if(fields.getUint32(2,true)!==info.size||fields.getUint32(6,true)!==info.checksum||
+        new TextDecoder('utf-8',{fatal:true}).decode(header.subarray(FILE_HEADER,FILE_HEADER+nameLength))!==info.name)
+        throw new Error('已保留的数据与当前文件不匹配，请从第 1 块重新传输。');
+    }
+    const transfer={blocks:new Map(),count:info.count,payload:PAYLOAD,
+      chunkPackets:new Uint8Array(Math.ceil(info.count/PACKETS_PER_CHUNK)),completeChunks:offset/PACKETS_PER_CHUNK,prefixPackets:offset};
+    for(let i=0;i<offset;i++)transfer.blocks.set(i,previous.transfer.blocks.get(i));
+    transfer.chunkPackets.fill(PACKETS_PER_CHUNK,0,offset/PACKETS_PER_CHUNK);
+    assembler.transfers.set(info.id,transfer);
+    this.entries.delete(key);
+    while(this.entries.size>=4)this.entries.delete(this.entries.keys().next().value);
+    this.entries.set(key,{info:{...info},transfer});
+    return assembler;
+  }
+  forget(info){if(info?.checksum!==undefined)this.entries.delete(resumeKey(info));}
+  list() {
+    return Array.from(this.entries.values(),({info,transfer})=>{
+      const prefix=transfer.prefixPackets??0;
+      return {name:info.name,received:transfer.blocks.size,total:info.count,completeChunks:transfer.completeChunks,
+        nextBlock:Math.min(Math.ceil(info.count/PACKETS_PER_CHUNK),Math.floor(prefix/PACKETS_PER_CHUNK)+1)};
+    });
+  }
 }
 
 </script>
@@ -1330,9 +1390,9 @@ function closeRetryMilliseconds(fast=true) {return Math.ceil((closeMessageSecond
 function closeLingerMilliseconds(fast=true) {return Math.ceil((2*closeMessageSeconds(fast)+1)*1000);}
 function closingSeconds(fast=true) {return 4*closeMessageSeconds(fast)+closeLingerMilliseconds(fast)/1000;}
 class TransferEstimate {
-  constructor(total,spec,window=4,{simplex=false,fullDuplex=false,now=()=>performance.now()}={}) {
+  constructor(total,spec,window=4,{simplex=false,fullDuplex=false,initial=0,now=()=>performance.now()}={}) {
     Object.assign(this,{total,spec,window,simplex,fullDuplex,now});this.started=now();this.pausedAt=null;this.paused=0;
-    this.done=0;this.frame=customProfile(spec).frame/RATE;
+    this.initial=initial;this.done=initial;this.frame=customProfile(spec).frame/RATE;
   }
   pause() {if(this.pausedAt===null)this.pausedAt=this.now();}
   resume() {if(this.pausedAt!==null){this.paused+=this.now()-this.pausedAt;this.pausedAt=null;}}
@@ -1343,7 +1403,8 @@ class TransferEstimate {
       Math.max(left*newFrame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
       left*newFrame+pending*frame+Math.ceil((this.total-confirmed)/Math.min(window*PACKETS_PER_CHUNK,SHORT_WINDOW_PACKETS))*round;
     const elapsed=Math.max(0,(this.now()-this.started-this.paused)/1000);
-    const measured=this.done?left*elapsed/this.done:baseline;
+    const progressed=this.done-this.initial;
+    const measured=progressed?left*elapsed/progressed:baseline;
     return {kind:'transfer',seconds:Math.max(baseline,measured),
       staleAfter:Math.max(12,3*Math.max(frame,newFrame)+round),
       note:this.simplex?'按单工播放/接收进度估算':this.fullDuplex?'按双向并行及逐包 ACK 估算，随补发调整':'含查询开销，随补发和实际进度调整'};
@@ -1617,7 +1678,10 @@ function validateTransferOptions(value = {}) {
   if ((duplex==='half'&&!HALF_WINDOWS.includes(window)) || typeof value.adaptive !== 'boolean') throw new Error('传输参数无效。');
   // Validate fallback profiles before accepting the session, too.
   transferProfiles(spec, value.adaptive);
-  return {spec, ...(duplex==='half'?{window}:{}), adaptive:value.adaptive,duplex};
+  const startBlock=value.startBlock??1;
+  if(!Number.isInteger(startBlock)||startBlock<1||startBlock>Math.ceil(MAX_PACKETS/PACKETS_PER_CHUNK)||
+      (duplex!=='half'&&startBlock!==1))throw new Error('起始块必须是有效的正整数，只有半双工模式支持从后续块开始传输。');
+  return {spec, ...(duplex==='half'?{window}:{}), adaptive:value.adaptive,duplex,...(startBlock>1?{startBlock}:{})};
 }
 function validateFileInfo(info) {
   if (!info || !Number.isInteger(info.id) || info.id < 0 || info.id > 0xffffffff ||
@@ -1628,6 +1692,7 @@ function validateFileInfo(info) {
     throw new Error('文件描述无效。');
   }
   fileReference(info.name);
+  if(info.checksum!==undefined)resumeKey(info);
   return info;
 }
 // Non-overlapping batches of first-attempt outcomes provide hysteresis. Repairs
@@ -1671,11 +1736,17 @@ class ReliableTransfer {
         '；最近一组新包首发未确认率 '+(loss*100).toFixed(1)+'%。');
     });
     this.window=session.options.window; this.goodWindows=0; this.badWindows=0; this.resent=0;
-    this.complete=false; this.sent=0;this.known=0;this.missing=0;
+    this.start=resumeOffset(session.options.startBlock,session.info.count);
+    this.confirmedPrefix=this.start;
+    this.status.fill(1,0,this.start);
+    this.complete=false; this.sent=this.start;this.known=this.start;this.missing=0;
   }
   report() {
     const known = this.known;
-    this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent,modulation:MODES[this.rate.profile.mode].toUpperCase()});
+    while(this.confirmedPrefix<this.status.length&&this.status[this.confirmedPrefix]===1)this.confirmedPrefix++;
+    this.node.progress({phase:'发送', sent:this.sent, total:this.status.length, confirmed:known, resent:this.resent,
+      completeChunks:this.sent===this.status.length?Math.ceil(this.sent/PACKETS_PER_CHUNK):Math.floor(this.sent/PACKETS_PER_CHUNK),
+      prefixPackets:this.confirmedPrefix,modulation:MODES[this.rate.profile.mode].toUpperCase()});
     this.node.estimate(known===this.status.length?{kind:'transfer',state:'数据已确认，等待会话结束'}:
       this.session.estimate.sample(this.sent,{confirmed:known,
       pending:this.missing,frame:this.frame,newFrame:this.rate.profile.frame/RATE,window:this.window}));
@@ -1711,6 +1782,7 @@ class ReliableTransfer {
       if(this.status[index]===1)this.known--;if(this.status[index]===2)this.missing--;
       if(absent)this.missing++;else this.known++;
       this.status[index]=absent ? 2 : 1; if (absent) missing.push(index);
+      if(absent)this.confirmedPrefix=Math.min(this.confirmedPrefix,index);
     }
     this.report(); return missing;
   }
@@ -1743,7 +1815,7 @@ class ReliableTransfer {
   }
   async run() {
     this.node.beginEstimate(this.session);
-    let offset=0;
+    let offset=this.start;
     while (offset<this.status.length && !this.complete) {
       const size=Math.min(this.window*PACKETS_PER_CHUNK,this.status.length-offset);
       const indexes=Array.from({length:size},(_,i)=>offset+i);
@@ -1832,9 +1904,10 @@ class FullDuplexTransfer extends ReliableTransfer {
   }
 }
 class SoundNode {
-  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000,duplex='half'}) {
+  constructor({role,transport,files=null,onStatus=()=>{},onProgress=()=>{},onEstimate=()=>{},onReceived=()=>{},rpcTimeout=null,retryDelay=1000,duplex='half',resumeStore=new ResumeStore()}) {
     if(!['half','full'].includes(duplex))throw new Error('双工模式无效。');
     this.duplex=duplex;transport.fullDuplex=duplex==='full';
+    this.resumeStore=resumeStore;
     Object.assign(this,{role,transport,files,onStatus,onProgress,onEstimate,onReceived,rpcTimeout,retryDelay});
     this.active=null; this.pending=new Map(); this.messages=new MessageAssembler(); this.responses=new Map();
     this.closed=new Map(); this.running=false; this.pollWait=null; this.lease=0;
@@ -1842,11 +1915,18 @@ class SoundNode {
     this.clientClosing=null;this.cancellations=new Map();
   }
   status(text) { this.onStatus(text); }
-  progress(value) { this.onProgress(value); }
+  progress(value) {
+    const s=this.active;
+    this.onProgress({...value,direction:s?.direction,
+      canResume:this.duplex==='half'&&['get','put'].includes(s?.op)&&s.info?.checksum!==undefined});
+  }
   estimate(value) { this.estimateValue=value;this.onEstimate(value); }
   beginEstimate(s) {
-    if(!s.estimate)s.estimate=new TransferEstimate(s.info.count,s.options.spec,s.options.window,{fullDuplex:this.duplex==='full'});
-    this.estimate(s.estimate.sample(0,{confirmed:0}));
+    const initial=resumeOffset(s.options.startBlock,s.info.count);
+    if(!s.estimate)s.estimate=new TransferEstimate(s.info.count,s.options.spec,s.options.window,{fullDuplex:this.duplex==='full',initial});
+    this.estimate(s.estimate.sample(initial,{confirmed:initial}));
+    this.progress({phase:s.direction==='send'?'发送':'接收',sent:initial,total:s.info.count,confirmed:initial,resent:0,
+      completeChunks:initial/PACKETS_PER_CHUNK,prefixPackets:initial});
   }
   profiles(session=null) {
     const profiles=[CONTACT_RPC,CONTACT_SHORT];
@@ -1879,7 +1959,8 @@ class SoundNode {
   async emit(message,signal) { await this.transport.sendMessage(message,tunePacket(message)?CONTACT_SHORT:CONTACT_RPC,signal); }
   async call(method, params, session, attempts=3, responseTimeout=null) {
     const priorEstimate=this.estimateValue;
-    const stage=({TUNE_BEGIN:'协商联络',TUNE_PREPARE:'试包准备',TUNE_DOWN:'下行试包与结果确认',
+    const stage=({HELLO:'请求联络',START:'启动传输',STATUS:'查询传输状态',ABORT:'取消传输',
+      TUNE_BEGIN:'协商联络',TUNE_PREPARE:'试包准备',TUNE_DOWN:'下行试包与结果确认',
       TUNE_RESULT:'双向试包最终结果确认',CLOSE:'关闭请求确认'})[method]||method;
     const label=stage+'（'+method+'）';
     const rid=method==='CLOSE'&&this.clientClosing?.session===session?this.clientClosing.rid:randomId(), key=session.sid+':'+rid;
@@ -1952,7 +2033,8 @@ class SoundNode {
     try {
       const result=s.assembler.accept(packet);
       if(!result)return;
-      this.progress({phase:'接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
+      this.progress({phase:'接收',sent:result.received,total:result.total,confirmed:result.received,resent:0,
+        completeChunks:result.completeChunks,prefixPackets:result.prefixPackets});
       if(!s.estimate)this.beginEstimate(s);
       this.estimate(s.estimate.sample(result.received));
       if(result.content) {
@@ -1979,6 +2061,7 @@ class SoundNode {
     try{await job;}finally{s.acks.delete(packet.index);}
   }
   async finishReceive(s,result) {
+    this.resumeStore.forget(s.info);
     if(this.role==='server') {
       s.result=await this.files.receive(s.info.name,result.content);
       await Promise.resolve(this.onReceived()).catch(()=>{});
@@ -1987,7 +2070,7 @@ class SoundNode {
     s.status='complete';
     this.status(this.role==='server' ? '文件已校验，请保存到本机：'+s.result.received : '文件校验成功，正在确认完成。');
   }
-  fail(s,error) { if(s.abort.signal.aborted||this.active!==s)return; s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
+  fail(s,error) { if(s.abort.signal.aborted||this.active!==s)return; this.resumeStore.forget(s.info);s.error=error.message; s.status='failed'; this.estimate(null);this.status(error.message); }
   async answerPoll(poll,s) {
     if(s.answering || poll.start+poll.size>s.info.count || poll.size>SHORT_WINDOW_PACKETS)return;
     s.answering=true;
@@ -2092,11 +2175,13 @@ class SoundNode {
         if(options.duplex!==this.duplex)throw new Error('两端传输模式不一致，请都选择相同的双工模式。');
         this.transport.assertSpec?.(options.spec);
         if(!['list','get','put'].includes(p.op))throw new Error('请求类型无效。');
+        if(p.op==='list'&&options.startBlock)throw new Error('文件列表必须从第 1 块开始传输。');
         s=this.newSession(m.sid,options); s.op=p.op; this.active=s; this.touch(s);
         this.status('收到客户端请求，正在准备'+(p.op==='list'?'文件列表':p.op==='get'?'下载文件':'接收上传')+'。');
         s.preparing=(async()=>{
           if(p.op==='put') {
             s.info=validateFileInfo({...p.file,id:randomId()});s.direction='receive';
+            if(this.duplex==='half')s.assembler=this.resumeStore.open(s.info,options.startBlock);
           } else {
             let name,content;
             if(p.op==='list') {
@@ -2108,8 +2193,10 @@ class SoundNode {
             }
             if(!s.record)s.record=makeFileRecord(name,content);
             s.info=validateFileInfo({id:randomId(),name,size:content.length,count:Math.ceil(s.record.length/PAYLOAD)});
+            if(p.op==='get'&&this.duplex==='half')s.info.checksum=recordChecksum(s.record);
             s.direction='send';
           }
+          resumeOffset(options.startBlock,s.info.count);
           aborted(s.abort.signal); s.status='ready'; this.profiles(s);
         })();
         try {await s.preparing;}catch(error){this.release(s,'请求失败，恢复静默监听。');throw error;}
@@ -2259,7 +2346,7 @@ class SoundNode {
   async transact(op,options,fileOrPath=null) {
     if(this.role!=='client' || this.active)throw new Error('当前不能发起新请求。');
     if(options.duplex!==undefined&&options.duplex!==this.duplex)throw new Error('传输参数与当前双工模式不一致。');
-    const s=this.newSession(sessionId(),validateTransferOptions({...options,duplex:this.duplex}));this.active=s; s.op=op;
+    const s=this.newSession(sessionId(),validateTransferOptions({...options,duplex:this.duplex,...(op==='list'?{startBlock:1}:{})}));this.active=s; s.op=op;
     this.estimate({kind:'transfer',state:'正在联络，等待文件信息'});
     try {
       await this.start(); let file;
@@ -2268,12 +2355,17 @@ class SoundNode {
         this.status('正在分段读取文件并计算校验…');
         s.record=await prepareFile(fileOrPath,fileOrPath?.name,s.abort.signal);
         file={name:fileOrPath.name,size:fileOrPath.size,count:Math.ceil(s.record.length/PAYLOAD)};
+        if(this.duplex==='half')file.checksum=recordChecksum(s.record);
+        resumeOffset(s.options.startBlock,file.count);
       }
       this.status('正在用固定联络信道请求服务端…');
       const offer=await this.call('HELLO',{op,...s.options,...(op==='put'?{file}:op==='get'?{path:fileReference(fileOrPath)}:{})},s,op==='get'?Infinity:3);
       s.info=validateFileInfo(offer.info);
       if(JSON.stringify(validateTransferOptions(offer.options))!==JSON.stringify(s.options))throw new Error('服务端返回了不同的传输参数。');
       if(op==='put' && (s.info.name!==file.name || s.info.size!==file.size || s.info.count!==file.count))throw new Error('服务端返回的文件描述不匹配。');
+      resumeOffset(s.options.startBlock,s.info.count);
+      if(op==='put'&&s.options.startBlock&&s.info.checksum!==file.checksum)throw new Error('服务端未确认续传文件的校验值。');
+      if(op==='get'&&this.duplex==='half')s.assembler=this.resumeStore.open(s.info,s.options.startBlock);
       s.direction=op==='put'?'send':'receive';s.started=true;this.profiles(s);
       this.beginEstimate(s);
       s.status='transferring';await this.call('START',{},s);
@@ -2478,6 +2570,19 @@ class SoundNode {
     return c.promise;
   }
 
+  forceCancel() {
+    const s=this.active;if(!s)return;
+    const c=s.cancellation;
+    if(c) {
+      c.abort.abort();clearTimeout(c.local?.timer);clearTimeout(c.remote?.timer);
+      c.done=true;c.session=null;c.resolve();
+      // Keep the cancelled session ID so delayed requests cannot restart it.
+    }
+    s.status='cancelled';s.error='传输已强制停止。';
+    this.release(s,'已强制停止本次传输，未确认对端关闭。'+
+      (this.role==='server'&&this.running?'服务端继续静默监听。':''));
+  }
+
   async stop(quiet=false) {
     for(const c of this.cancellations.values()){
       c.abort.abort();clearTimeout(c.local?.timer);clearTimeout(c.remote?.timer);
@@ -2494,9 +2599,17 @@ class SoundNode {
 <script>
 // Source: audio.js
 'use strict';
-function inputConstraints(deviceId='') {
-  return {audio:{channelCount:{ideal:1},
-    echoCancellation:false,noiseSuppression:false,autoGainControl:false,
+function validateCaptureMode(mode) {
+  if(!['data','voice'].includes(mode))throw new Error('采集模式无效。');
+  return mode;
+}
+function inputConstraints(deviceId='',captureMode='data') {
+  validateCaptureMode(captureMode);
+  // Voice capture leaves the rest of the browser's speech preset intact.
+  // This is a preference, not access to Android's native AudioSource API.
+  const processing=captureMode==='voice'?{echoCancellation:true}:
+    {channelCount:{ideal:1},echoCancellation:false,noiseSuppression:false,autoGainControl:false};
+  return {audio:{...processing,
     ...(deviceId?{deviceId:{exact:deviceId}}:{})}};
 }
 function inputDescription(state) {
@@ -2504,8 +2617,11 @@ function inputDescription(state) {
   const flag=value=>value===false?'关闭':value===true?'开启':typeof value==='string'?value:'未报告';
   return '浏览器报告输入：'+(state.label||'未提供设备名称')+
     ' · 采集 '+hz(state.sampleRate)+' · 音频处理 '+hz(state.contextRate)+
+    ' · 声道 '+(Number.isInteger(state.channelCount)&&state.channelCount>0?state.channelCount:'未报告')+
+    ' · 轨道供样 '+(state.readyState==='ended'?'已结束':state.enabled===false?'已禁用':state.muted===true?'暂停':state.muted===false?'未报告暂停':'未报告')+
     ' · 回声消除 '+flag(state.echoCancellation)+' · 降噪 '+flag(state.noiseSuppression)+
-    ' · 自动增益 '+flag(state.autoGainControl);
+    ' · 自动增益 '+flag(state.autoGainControl)+
+    (state.captureMode==='voice'?' · 请求：语音采集（实验）；不代表已切换系统录音源':'');
 }
 function validateHighpass(value={mode:'off',frequency:300}) {
   if(!value||!['off','manual'].includes(value.mode)||
@@ -2524,8 +2640,9 @@ class SoundCapture extends AudioWorkletProcessor {
 }
 registerProcessor('sound-capture',SoundCapture);`;
 class AudioTransport {
-  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',onInput=()=>{}}={}) {
+  constructor({gain=0.77,onError=()=>{},fullDuplex=false,onSpectrum=()=>{},highpass,onFilter=()=>{},onState=()=>{},inputDeviceId='',captureMode='data',onInput=()=>{}}={}) {
     this.inputDeviceId=inputDeviceId;this.onInput=onInput;
+    this.captureMode=validateCaptureMode(captureMode);
     this.onState=onState;
     this.fullDuplex=fullDuplex;
     this.onSpectrum=onSpectrum;this.inputAnalyser=null;this.outputAnalyser=null;this.filteredAnalyser=null;
@@ -2546,10 +2663,15 @@ class AudioTransport {
     if(this.stream)throw new Error('请先停止监听，再切换输入设备。');
     this.inputDeviceId=deviceId;
   }
+  setCaptureMode(mode) {
+    if(this.stream)throw new Error('请先停止监听，再切换采集模式。');
+    this.captureMode=validateCaptureMode(mode);
+  }
   inputState() {
     const track=this.stream?.getAudioTracks()[0];
     if(!track)return null;
-    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate};
+    return {...track.getSettings?.(),label:track.label||'',contextRate:this.context.sampleRate,captureMode:this.captureMode,
+      muted:track.muted,enabled:track.enabled,readyState:track.readyState};
   }
   filterState() {
     const lows=this.specs.map(p=>p.spec?.low).filter(x=>Number.isFinite(x)&&x>0);
@@ -2621,7 +2743,7 @@ class AudioTransport {
     // Called directly from the user's start/request click to unlock Safari audio.
     const resumed=this.context.resume();
     try {
-      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId));
+      this.stream=await navigator.mediaDevices.getUserMedia(inputConstraints(this.inputDeviceId,this.captureMode));
       await resumed;
       const actualDevice=this.stream.getAudioTracks()[0]?.getSettings?.().deviceId;
       if(this.inputDeviceId&&!['default','communications'].includes(this.inputDeviceId)&&actualDevice&&actualDevice!==this.inputDeviceId)
@@ -2637,7 +2759,11 @@ class AudioTransport {
       if(ctx.audioWorklet){
         const url=URL.createObjectURL(new Blob([CAPTURE_WORKLET],{type:'text/javascript'}));
         try {
-          await ctx.audioWorklet.addModule(url);this.processor=new AudioWorkletNode(ctx,'sound-capture');
+          await ctx.audioWorklet.addModule(url);
+          // Match the analyser's mono down-mix and the ScriptProcessor fallback.
+          // Otherwise a stereo stream is plotted as L+R but decoded as L only.
+          this.processor=new AudioWorkletNode(ctx,'sound-capture',{
+            channelCount:1,channelCountMode:'explicit',channelInterpretation:'speakers'});
           this.processor.port.onmessage=event=>receive(event.data);
         }catch{}finally{URL.revokeObjectURL(url);}
       }
@@ -2654,7 +2780,12 @@ class AudioTransport {
       this.startSpectrum();
       this.updateHighpass();
       this.onInput(this.inputState());
-      this.stream.getAudioTracks()[0].addEventListener('ended',()=>this.onError(new Error('麦克风已断开，请重新开启。')));
+      const track=this.stream.getAudioTracks()[0];
+      const current=()=>this.stream?.getAudioTracks()[0]===track;
+      for(const event of ['mute','unmute'])track.addEventListener(event,()=>{if(current())this.onInput(this.inputState());});
+      track.addEventListener('ended',()=>{if(current()){
+        this.onInput(this.inputState());this.onError(new Error('麦克风已断开，请重新开启。'));
+      }});
     } catch(error){await this.stop();throw error;}
   }
   enqueue(action,signal) {
@@ -2749,7 +2880,8 @@ class SimplexNode {
       const s=this.active;
       if(s.fileId!==packet.id){s.fileId=packet.id;s.estimate=new TransferEstimate(result.total,s.spec,4,{simplex:true});}
       this.onEstimate(s.estimate.sample(result.received));
-      this.onProgress({phase:'单工接收',sent:result.received,total:result.total,confirmed:result.received,resent:0});
+      this.onProgress({phase:'单工接收',direction:'receive',sent:result.received,total:result.total,confirmed:result.received,resent:0,
+        completeChunks:result.completeChunks});
       if(result.content) {
         this.onEstimate({kind:'transfer',state:'已完成接收并校验'});
         this.onFeedback('');this.onFile(result);
@@ -2944,10 +3076,78 @@ class ScreenAwake {
 const $=id=>document.getElementById(id);
 const spectrumDisplay=new SpectrumDisplay($('input-spectrum'),$('output-spectrum'),$('input-spectrum-status'),$('output-spectrum-status'));
 const sharedFiles=new FileSelection(),receivedURLs=new Map();
+const resumeStore=new ResumeStore();
+// Translate peer errors only when displaying them; Python keeps its English messages.
+const peerErrorTranslations=new Map([
+  ['Invalid file name.','文件名无效。'],
+  ['Start block is outside this file. Blocks are numbered from 1.','起始块超出文件范围，块号从 1 开始。'],
+  ['Files must be smaller than 4 GiB.','文件必须小于 4 GiB。'],
+  ['Invalid packet index.','包编号无效。'],
+  ['Source file changed during transmission.','源文件在传输过程中发生了变化。'],
+  ['Source file was truncated during transmission.','源文件在传输过程中被截断。'],
+  ['The out directory contains more than 10000 files.','服务端 out/ 目录中的文件超过 10000 个。'],
+  ['The requested file is not available in out/.','请求的文件不在服务端 out/ 目录中，请重新获取文件列表。'],
+  ['Invalid packet count.','总包数无效。'],
+  ['A file checksum is required for resume.','断点续传需要文件校验值。'],
+  ['The partial-file directory must not be a symbolic link.','服务端的断点目录不能是符号链接。'],
+  ['Partial-file records must not be symbolic links.','服务端的断点文件不能是符号链接。'],
+  ['Invalid checkpoint.','断点记录无效。'],
+  ['Missing prefix data.','起始块之前的数据缺失。'],
+  ['No matching complete prefix for this start block. Select an earlier block or start from block 1.','未找到此起始块所需的完整前缀数据，请选择更早的块或从第 1 块重新传输。'],
+  ['A retained partial file and checksum are required for resume.','断点续传需要保留的未完成文件及其校验值。'],
+  ['Incomplete retained header.','保留的文件头不完整。'],
+  ['Invalid retained header.','保留的文件头无效。'],
+  ['Retained prefix does not match the negotiated file.','保留的数据与协商的文件不匹配。'],
+  ['Transfer identification mismatch.','传输标识不匹配。'],
+  ['Invalid data packet.','数据包无效。'],
+  ['Incomplete file header.','文件头不完整。'],
+  ['Invalid file length.','文件长度无效。'],
+  ['The received file does not match the negotiated metadata.','收到的文件与协商的信息不一致。'],
+  ['File CRC verification failed.','文件 CRC 校验失败。'],
+  ['Cannot allocate a received file name.','服务端无法为收到的文件分配文件名。'],
+  ['Invalid transfer options.','传输参数无效。'],
+  ['This server supports half-duplex sessions only.','此服务端仅支持半双工会话。'],
+  ['Invalid window or adaptive setting.','窗口或自动适应设置无效。'],
+  ['Start block must be a positive integer.','起始块必须是正整数。'],
+  ['Missing file metadata.','缺少文件信息。'],
+  ['Invalid file checksum.','文件校验值无效。'],
+  ['Invalid file metadata.','文件信息无效。'],
+  ['Invalid request.','请求无效。'],
+  ['Invalid request parameters.','请求参数无效。'],
+  ['The server is busy with another session.','服务端正在处理另一会话，请稍后重试。'],
+  ['This session has already ended.','此会话已经结束，请重新发起请求。'],
+  ['Select half-duplex on both devices.','请在两端都选择半双工模式。'],
+  ['Unsupported file operation.','不支持此文件操作。'],
+  ['File listings must start from block 1.','文件列表必须从第 1 块开始传输。'],
+  ['Missing upload metadata.','缺少上传文件信息。'],
+  ['The session does not exist or has ended.','会话不存在或已结束。'],
+  ['The session is closing.','会话正在关闭。'],
+  ['Not a tuning session.','当前不是参数协商会话。'],
+  ['Invalid probe parameters.','测试包参数无效。'],
+  ['Probe identification mismatch.','测试标识不匹配。'],
+  ['Unsupported tuning request.','不支持此协商请求。'],
+  ['A tuning session cannot start a file transfer.','参数协商不能启动文件传输。'],
+  ['The file has not been received completely.','文件尚未接收完整。'],
+  ['Close identification mismatch.','关闭请求标识不匹配。'],
+  ['Unsupported request.','不支持此请求。'],
+  ['Missing modulation profile.','缺少调制参数。'],
+  ['Profile values must be integers.','调制参数必须为整数。'],
+  ['Invalid modulation profile.','调制参数无效。'],
+  ['The frequency band must contain at least 32 carriers.','频带必须包含至少 32 个子载波，请加宽频带或增加 FFT 点数。'],
+  ['Invalid frame size.','帧长度无效。'],
+  ['A packet exceeds 30 seconds; widen the band or raise the rate.','单包超过 30 秒，请加宽频带或提高码率。'],
+]);
+function browserMessage(message){
+  let text=String(message);
+  for(const [english,chinese] of peerErrorTranslations)text=text.split(english).join(chinese);
+  return text;
+}
 let node=null,simplex=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
 let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download',directionSettings={};
 const duplexSettings={half:directionSettings,full:{}};
+const NEGOTIATION_CACHE_KEY='soundcat.negotiated-settings.v1';
+const savedNegotiations={};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 let estimateTimer=null;
 let pageLeaving=false;
@@ -3006,6 +3206,7 @@ function showEstimate(value){
   render();if(!value.state)estimateTimer=setInterval(render,1000);
 }
 function log(message){
+  message=browserMessage(message);
   $('status').textContent=message;const item=document.createElement('li');
   item.textContent=new Date().toLocaleTimeString()+' · '+message;$('events').prepend(item);
   while($('events').children.length>60)$('events').lastChild.remove();renderControls();
@@ -3020,10 +3221,48 @@ function showSettings(settings){
   for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
   if(settings.window!==undefined)$('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
 }
+function validatedNegotiation(mode,pair) {
+  if(!['half','full'].includes(mode))throw new Error('缓存模式无效。');
+  const result={};
+  for(const direction of ['upload','download']) {
+    const settings=validateTransferOptions(pair?.[direction]);
+    if(settings.duplex!==mode)throw new Error('缓存参数模式不匹配。');
+    result[direction]=settings;
+  }
+  return result;
+}
+function saveNegotiation(mode,pair) {
+  savedNegotiations[mode]=validatedNegotiation(mode,pair);
+  try {
+    const storage=globalThis.localStorage;if(!storage)return false;
+    storage.setItem(NEGOTIATION_CACHE_KEY,JSON.stringify({version:1,protocol:PROTOCOL_VERSION,lastMode:mode,modes:savedNegotiations}));
+    return true;
+  } catch{return false;}
+}
+function restoreNegotiations() {
+  let cache;
+  try{cache=JSON.parse(globalThis.localStorage?.getItem(NEGOTIATION_CACHE_KEY)||'null');}catch{return;}
+  if(cache?.version!==1||cache.protocol!==PROTOCOL_VERSION)return;
+  for(const mode of ['half','full']) {
+    try {
+      const pair=validatedNegotiation(mode,cache.modes?.[mode]);
+      savedNegotiations[mode]=pair;
+      // Keep the saved snapshot separate from editable in-page settings.
+      Object.assign(duplexSettings[mode],validatedNegotiation(mode,pair));
+    } catch{} // A damaged mode must not prevent restoring the other one.
+  }
+  const mode=['half','full'].includes(cache.lastMode)&&savedNegotiations[cache.lastMode]?cache.lastMode:
+    ['half','full'].find(value=>savedNegotiations[value]);
+  if(!mode)return;
+  transmissionMode=mode;$('transmission-mode').value=mode;directionSettings=duplexSettings[mode];
+  showSettings(directionSettings[settingsDirection]);
+  showNegotiation('已恢复上次'+(mode==='full'?'全双工':'半双工')+'协商的上传和下载参数，可直接传输。设备或连接环境改变后请重新协商。');
+}
 function transferOptions(op){
   directionSettings[settingsDirection]=options();
   const settings=directionSettings[op==='put'?'upload':'download'];
-  return {...settings,window:settings.window??16,duplex:transmissionMode==='full'?'full':'half'};
+  const startBlock=transmissionMode==='half'&&op!=='list'?Number($('start-block').value):1;
+  return {...validateTransferOptions({...settings,window:settings.window??16,duplex:transmissionMode==='full'?'full':'half',startBlock}),window:settings.window??16};
 }
 function renderControls(){
   const oneWay=$('transmission-mode').value==='simplex',server=$('role').value==='server';
@@ -3038,6 +3277,13 @@ function renderControls(){
   $('simplex-stop').disabled=!simplex?.active;
   $('direction-label').hidden=oneWay;$('direction-hint').hidden=oneWay;$('simplex-settings-hint').hidden=!oneWay;$('half-status-hint').hidden=oneWay;
   for(const id of controls)$(id).disabled=active;
+  $('start-block-settings').hidden=transmissionMode!=='half'||server;
+  $('start-block').disabled=active||transmissionMode!=='half'||server;
+  const partials=resumeStore.list().filter(item=>item.received>0);
+  $('resume-status').hidden=transmissionMode!=='half'||!partials.length;
+  $('resume-status').textContent=partials.map(item=>item.name+'：已接收包数 '+item.received+'/'+item.total+
+    ' | 续传起始块 '+item.nextBlock+'。').join(' ')+
+    ' 请保持接收页面打开，刷新会清除未完成文件。';
   $('window-label').hidden=oneWay||transmissionMode==='full';
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
@@ -3049,6 +3295,7 @@ function renderControls(){
   const playbackOnly=oneWay&&$('simplex-role').value==='send';
   $('input-device-settings').hidden=playbackOnly;
   $('input-device').disabled=active||listening||playbackOnly;
+  $('capture-mode').disabled=active||listening||playbackOnly;
   $('refresh-input-devices').disabled=active||listening||playbackOnly;
   $('highpass-mode').disabled=active||listening||playbackOnly;
   $('highpass-frequency-label').hidden=$('highpass-mode').value!=='manual';
@@ -3071,19 +3318,24 @@ function renderControls(){
   $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
-  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
+  let text=(p.direction==='receive'?'已接收包数':'已发送包数')+' '+p.sent+'/'+p.total;
+  if(p.direction!=='receive')text+=' | 已确认包数 '+p.confirmed+'/'+p.total;
+  if(p.canResume&&Number.isInteger(p.prefixPackets)&&p.prefixPackets<p.total)
+    text+=' | 续传起始块 '+(Math.floor(p.prefixPackets/PACKETS_PER_CHUNK)+1);
+  $('progress-text').textContent=text;renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
-  node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
+  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,captureMode:$('capture-mode').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,resumeStore,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,captureMode:$('capture-mode').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
   simplex.transport.setInputDevice($('input-device').value);
+  simplex.transport.setCaptureMode($('capture-mode').value);
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
@@ -3141,7 +3393,7 @@ $('refresh-input-devices').addEventListener('click',()=>action(async()=>{
     throw new Error('当前浏览器无法列出音频输入，请使用 HTTPS 页面和支持麦克风权限的浏览器。');
   busy=true;renderControls();let stream;
   try {
-    stream=await navigator.mediaDevices.getUserMedia(inputConstraints());
+    stream=await navigator.mediaDevices.getUserMedia(inputConstraints('',$('capture-mode').value));
     await refreshInputDevices();
     $('input-device-status').textContent='设备列表已刷新，请选择与其他 App 相同的输入，再开始监听。';
   } finally{stream?.getTracks().forEach(track=>track.stop());busy=false;}
@@ -3149,6 +3401,11 @@ $('refresh-input-devices').addEventListener('click',()=>action(async()=>{
 $('input-device').addEventListener('change',()=>action(async()=>{
   const id=$('input-device').value;node?.transport.setInputDevice(id);simplex?.transport.setInputDevice(id);
   $('input-device-status').textContent='输入选择已更改，下次开启监听时生效。';
+}));
+$('capture-mode').addEventListener('change',()=>action(async()=>{
+  const mode=$('capture-mode').value;
+  node?.transport.setCaptureMode(mode);simplex?.transport.setCaptureMode(mode);
+  $('input-device-status').textContent='采集模式已更改，下次开启监听时生效。请核对输入频谱和浏览器报告的设置。';
 }));
 navigator.mediaDevices?.addEventListener?.('devicechange',()=>refreshInputDevices().catch(()=>{}));
 refreshInputDevices().catch(()=>{});
@@ -3179,13 +3436,17 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
     const n=await getNode(),result=await n.negotiate({thorough:$('tuning-depth').value==='thorough'});
     for(const direction of ['upload','download'])directionSettings[direction]=result[direction].options;
     showSettings(directionSettings[settingsDirection]);
-    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。',result);
+    const saved=saveNegotiation(transmissionMode,directionSettings);
+    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。'+
+      (saved?' 已保存，下次打开自动恢复。':' 本次参数已应用，但浏览器无法保存，下次打开需重新协商。'),result);
   }catch(error){showNegotiation('协商未完成，保留原传输参数。');throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
 $('force-stop').addEventListener('click',()=>action(async()=>{
-  const current=node;if(current)await current.stop(true);if(node===current)node=null;
+  const current=node;
+  if(current?.role==='server'){current.forceCancel();return;}
+  if(current)await current.stop(true);if(node===current)node=null;
   log('已强制停止本机，未确认对端关闭。');
 }));
 $('transmission-mode').addEventListener('change',()=>action(async()=>{
@@ -3228,6 +3489,7 @@ window.addEventListener('pagehide',()=>{pageLeaving=true;screenAwake.setActive(f
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
 directionSettings.upload=options();directionSettings.download=options();simplexSettings=options();
 for(const direction of ['upload','download'])duplexSettings.full[direction]=validateTransferOptions({...options(),duplex:'full'});
+restoreNegotiations();
 summary();renderControls();renderShared();renderReceived();
 
 </script>

@@ -3,3 +3,9 @@ node_modules/
 .local/
 certs/
 .DS_Store
+__pycache__/
+*.py[cod]
+soundcat_config.json
+.soundcat-server.*
+in/
+out/

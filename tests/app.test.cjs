@@ -1,6 +1,6 @@
 'use strict';
 const {test}=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs'),path=require('node:path');
-function setup({wakeLock,mediaDevices={getUserMedia(){}}}={}){
+function setup({wakeLock,mediaDevices={getUserMedia(){}},localStorage}={}){
  const html=fs.readFileSync(path.join(__dirname,'../tools/index.template.html'),'utf8'),elements=new Map();
  class Element {
   constructor(){this.value='';this.files=[];this.children=[];this.listeners={};}
@@ -20,13 +20,76 @@ function setup({wakeLock,mediaDevices={getUserMedia(){}}}={}){
   }
   elements.set(id,node);
  }
- const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,Blob,URL,setTimeout,clearTimeout,setInterval,clearInterval,
+ const context=vm.createContext({TextEncoder,TextDecoder,AbortController,performance,Blob,URL,setTimeout,clearTimeout,setInterval,clearInterval,localStorage,
   window:{isSecureContext:true,addEventListener(){}},navigator:{wakeLock,mediaDevices},
   document:{addEventListener(){},getElementById:id=>{assert.ok(elements.has(id),'missing DOM element '+id);return elements.get(id);},
    createElement:()=>new Element(),querySelectorAll:()=>[]}});
  for(const file of ['modem.js','files.js','estimates.js','tuning.js','protocol.js','audio.js','simplex.js','spectrum.js','awake.js','app.js'])vm.runInContext(fs.readFileSync(path.join(__dirname,'..',file),'utf8'),context);
  return {elements,run:code=>vm.runInContext(code,context)};
 }
+test('one shared start block applies to uploads and downloads but not listings or other modes',async()=>{
+ const {elements:e,run}=setup();await Promise.resolve();
+ assert.equal(run('transferOptions("get").startBlock'),undefined);
+ assert.equal(e.has('download-start-block'),false);assert.equal(e.has('upload-start-block'),false);
+ e.get('start-block').value='3';
+ assert.equal(run('transferOptions("get").startBlock'),3);
+ assert.equal(run('transferOptions("put").startBlock'),3);
+ assert.equal(run('transferOptions("list").startBlock'),undefined);
+ e.get('start-block').value='0';assert.throws(()=>run('transferOptions("get")'),/起始块/);
+ assert.equal(run('transferOptions("list").startBlock'),undefined);
+ e.get('start-block').value='3';
+ run('busy=true;renderControls()');assert.equal(e.get('start-block').disabled,true);
+ run('busy=false');e.get('transmission-mode').value='full';await e.get('transmission-mode').listeners.change();
+ assert.equal(e.get('start-block-settings').hidden,true);
+ assert.equal(run('transferOptions("get").startBlock'),undefined);
+ e.get('transmission-mode').value='half';await e.get('transmission-mode').listeners.change();
+ assert.equal(e.get('start-block-settings').hidden,false);
+ assert.equal(run('transferOptions("get").startBlock'),3);
+ assert.equal(await run('getNode().then(n=>n.resumeStore===resumeStore)'),true);
+ run('screenAwake.setActive(false)');
+});
+test('connection status shows only packet counts and the safe confirmed resume block',()=>{
+ const {elements:e,run}=setup();
+ run('progress({phase:"Sending",direction:"send",sent:64,total:100,confirmed:47,completeChunks:4,prefixPackets:15,canResume:true,resent:2})');
+ const text=e.get('progress-text').textContent;
+ assert.equal(text,'已发送包数 64/100 | 已确认包数 47/100 | 续传起始块 1');
+ run('progress({phase:"Sending",direction:"send",sent:100,total:100,confirmed:100,completeChunks:7,prefixPackets:100,canResume:true})');
+ assert.equal(e.get('progress-text').textContent,'已发送包数 100/100 | 已确认包数 100/100');
+});
+test('received packet counts and retained resume hints do not skip a gap in the first block',()=>{
+ const {elements:e,run}=setup();
+ run(`const receipt=resumeStore.open({id:7,name:'gap.bin',size:50000,count:49,checksum:123});
+   let received;
+   for(let i=0;i<32;i++)if(i!==5)received=receipt.accept({id:7,count:49,index:i,block:new Uint8Array(1024)});
+   progress({phase:'Receiving',direction:'receive',sent:received.received,total:received.total,confirmed:received.received,
+     completeChunks:received.completeChunks,prefixPackets:received.prefixPackets,canResume:true});`);
+ assert.equal(e.get('progress-text').textContent,'已接收包数 31/49 | 续传起始块 1');
+ assert.match(e.get('resume-status').textContent,/已接收包数 31\/49 \| 续传起始块 1/);
+ assert.doesNotMatch(e.get('resume-status').textContent,/blocks|prefix/);
+ run(`received=receipt.accept({id:7,count:49,index:5,block:new Uint8Array(1024)});
+   progress({phase:'Receiving',direction:'receive',sent:received.received,total:received.total,confirmed:received.received,
+     completeChunks:received.completeChunks,prefixPackets:received.prefixPackets,canResume:true});`);
+ assert.equal(e.get('progress-text').textContent,'已接收包数 32/49 | 续传起始块 3');
+ run('node=null;renderControls()');
+ assert.match(e.get('resume-status').textContent,/已接收包数 32\/49 \| 续传起始块 3/);
+ assert.equal(e.get('progress-text').textContent,'已接收包数 32/49 | 续传起始块 3');
+});
+test('file-list and non-resumable progress never suggest a resume block',()=>{
+ const {elements:e,run}=setup();
+ run('progress({phase:"Receiving",direction:"receive",sent:1,total:1,confirmed:1,completeChunks:1,prefixPackets:1,canResume:false})');
+ assert.equal(e.get('progress-text').textContent,'已接收包数 1/1');
+});
+test('Python peer errors are displayed in Chinese in both current status and event history',()=>{
+ const {elements:e,run}=setup();
+ run(`log('No matching complete prefix for this start block. Select an earlier block or start from block 1. 数据发送已停止，正在进行取消四次挥手。')`);
+ assert.equal(e.get('status').textContent,'未找到此起始块所需的完整前缀数据，请选择更早的块或从第 1 块重新传输。 数据发送已停止，正在进行取消四次挥手。');
+ assert.match(e.get('events').children[0].textContent,/未找到此起始块所需的完整前缀数据/);
+ assert.doesNotMatch(e.get('events').children[0].textContent,/No matching|Select an earlier/);
+ run(`log('File CRC verification failed.')`);
+ assert.equal(e.get('status').textContent,'文件 CRC 校验失败。');
+ run(`log('文件校验成功：report.bin')`);
+ assert.equal(e.get('status').textContent,'文件校验成功：report.bin');
+});
 test('mode switching keeps half/full direction settings independent and hides query controls only where unused',async()=>{
  const {elements:e,run}=setup();await Promise.resolve();
  const change=async(id,value)=>{e.get(id).value=value;await e.get(id).listeners.change();};
@@ -102,6 +165,21 @@ test('cancellation UI retains listening while waiting and provides a separate fo
  assert.equal(stopped,true);assert.equal(run('node'),null);assert.equal(e.get('force-stop').hidden,true);
  assert.match(e.get('status').textContent,/未确认对端关闭/);
 });
+test('server force-stop button releases the transfer while stop-service closes listening',async()=>{
+ const {elements:e,run}=setup();e.get('role').value='server';
+ const n=await run('getNode()');let stopped=0;
+ n.transport.stop=async()=>{stopped++;};n.transport.setProfiles=()=>{};n.running=true;
+ run(`node.active=node.newSession('0011223344556677',options());
+   node.active.op='put';node.beginCancellation(node.active.sid);renderControls();`);
+ const cancelled=n.active.cancellation;
+ await e.get('force-stop').listeners.click();
+ assert.equal(run('node'),n);assert.equal(n.running,true);assert.equal(n.active,null);assert.equal(stopped,0);
+ assert.equal(cancelled.done,true);assert.equal(cancelled.abort.signal.aborted,true);
+ assert.equal(e.get('force-stop').hidden,true);assert.equal(e.get('start-server').disabled,true);
+ assert.equal(e.get('stop-server').disabled,false);assert.match(e.get('status').textContent,/服务端继续静默监听/);
+ await e.get('stop-server').listeners.click();
+ assert.equal(stopped,1);assert.equal(n.running,false);assert.equal(run('node'),null);
+});
 
 test('window selector offers 4, 8, 16 and 32 blocks with 16 as default',()=>{
  const {elements:e,run}=setup();
@@ -139,4 +217,111 @@ test('input detection releases its temporary stream and unlocks controls after e
  await e.get('refresh-input-devices').listeners.click();
  assert.equal(stopped,1);assert.equal(run('busy'),false);assert.equal(e.get('refresh-input-devices').disabled,false);
  assert.match(e.get('status').textContent,/enumeration failed/);
+});
+
+test('capture mode reaches detection and both transports, and is locked during listening',async()=>{
+ const requests=[];
+ const mediaDevices={async enumerateDevices(){return [];},async getUserMedia(options){requests.push(options);return {getTracks:()=>[{stop(){}}]};}};
+ const {elements:e,run}=setup({mediaDevices});
+ assert.equal(e.get('capture-mode').value,'data');
+ e.get('capture-mode').value='voice';await e.get('capture-mode').listeners.change();
+ await e.get('refresh-input-devices').listeners.click();
+ assert.deepEqual(JSON.parse(JSON.stringify(requests[0])),{audio:{echoCancellation:true}});
+ const node=await run('getNode()'),simplex=run('getSimplex()');
+ assert.equal(node.transport.captureMode,'voice');assert.equal(simplex.transport.captureMode,'voice');
+ node.running=true;run('renderControls()');assert.equal(e.get('capture-mode').disabled,true);
+ node.running=false;run('renderControls()');assert.equal(e.get('capture-mode').disabled,false);
+ e.get('capture-mode').value='data';await e.get('capture-mode').listeners.change();
+ assert.equal(node.transport.captureMode,'data');assert.equal(simplex.transport.captureMode,'data');
+ e.get('transmission-mode').value='simplex';await e.get('transmission-mode').listeners.change();
+ assert.equal(e.get('capture-mode').disabled,true);
+});
+
+function memoryStorage(initial={}) {
+ const data=new Map(Object.entries(initial));
+ return {data,getItem:key=>data.get(key)??null,setItem:(key,value)=>data.set(key,String(value))};
+}
+function negotiatedResult(mode='half',low=2000) {
+ const settings=(spec)=>({spec,adaptive:true,...(mode==='full'?{duplex:'full'}:{window:16})});
+ return {upload:{options:settings({low,high:12000,fft:1024,cp:4,mode:6,fec:2}),received:8,count:8,estimatedKbps:10},
+  download:{options:settings({low:low+500,high:16000,fft:2048,cp:5,mode:7,fec:3}),received:8,count:8,estimatedKbps:12}};
+}
+async function tuneInUI(app,mode,result,error) {
+ const {elements:e,run}=app;
+ if(e.get('transmission-mode').value!==mode){e.get('transmission-mode').value=mode;await e.get('transmission-mode').listeners.change();}
+ const node=await run('getNode()');node.negotiate=async()=>{if(error)throw error;return result;};node.stop=async()=>{};
+ await e.get('auto-negotiate').listeners.click();
+}
+const cacheKey='soundcat.negotiated-settings.v1';
+const plain=value=>JSON.parse(JSON.stringify(value));
+
+for(const mode of ['half','full'])test(mode+' successful negotiation restores both directions and mode on reopening without microphone access',async()=>{
+ const storage=memoryStorage(),app=setup({localStorage:storage}),result=negotiatedResult(mode);
+ await tuneInUI(app,mode,result);assert.match(app.elements.get('negotiation-result').textContent,/已保存/);
+ let opened=0;const restored=setup({localStorage:storage,mediaDevices:{getUserMedia(){opened++;throw new Error('unexpected capture');}}});
+ assert.equal(opened,0);assert.equal(restored.elements.get('transmission-mode').value,mode);
+ assert.equal(restored.elements.get('frequency-low').value,result.download.options.spec.low);
+ assert.match(restored.elements.get('negotiation-result').textContent,/已恢复/);
+ for(const [op,direction] of [['put','upload'],['get','download']]){
+  const settings=restored.run(`transferOptions('${op}')`);
+  assert.deepEqual(plain(settings.spec),result[direction].options.spec);assert.equal(settings.duplex,mode);
+  assert.equal(settings.adaptive,true);assert.equal(settings.window,16);
+ }
+ assert.equal(restored.run('node'),null);
+});
+
+test('quick and detailed successes replace their own saved mode without overwriting the other mode or saving manual edits',async()=>{
+ const storage=memoryStorage(),app=setup({localStorage:storage});
+ await tuneInUI(app,'half',negotiatedResult('half'));
+ app.elements.get('tuning-depth').value='thorough';await tuneInUI(app,'full',negotiatedResult('full',3000));
+ app.elements.get('frequency-low').value='4500';await app.elements.get('frequency-low').listeners.change();
+ await tuneInUI(app,'half',negotiatedResult('half',2500));
+ const reopened=setup({localStorage:storage});
+ assert.equal(reopened.elements.get('transmission-mode').value,'half');
+ assert.equal(reopened.run("transferOptions('put').spec.low"),2500);
+ reopened.elements.get('transmission-mode').value='full';await reopened.elements.get('transmission-mode').listeners.change();
+ assert.equal(reopened.run("transferOptions('get').spec.low"),3500,'the manual full-duplex edit must not change its saved successful result');
+ assert.equal(reopened.run("transferOptions('put').spec.low"),3000);
+ assert.equal(reopened.elements.get('window-label').hidden,true);
+});
+
+test('cancelled and failed negotiation leave the previous successful cache intact',async()=>{
+ const storage=memoryStorage(),app=setup({localStorage:storage});await tuneInUI(app,'half',negotiatedResult());
+ const saved=storage.getItem(cacheKey);
+ for(const reason of ['传输已取消。','服务端未应答']){
+  await tuneInUI(app,'half',null,new Error(reason));assert.equal(storage.getItem(cacheKey),saved);
+  assert.match(app.elements.get('negotiation-result').textContent,/协商未完成/);
+ }
+ const reopened=setup({localStorage:storage});assert.equal(reopened.run("transferOptions('put').spec.low"),2000);
+});
+
+test('unreadable or unwritable browser storage does not turn successful negotiation into a failure',async()=>{
+ const localStorage={getItem(){throw new Error('blocked');},setItem(){throw new Error('quota');}};
+ const app=setup({localStorage}),result=negotiatedResult();await tuneInUI(app,'half',result);
+ assert.match(app.elements.get('negotiation-result').textContent,/参数已应用.*无法保存/);
+ assert.doesNotMatch(app.elements.get('negotiation-result').textContent,/协商未完成/);
+ assert.deepEqual(plain(app.run("transferOptions('put').spec")),result.upload.options.spec);
+});
+
+test('corrupt, obsolete and invalid cached options are ignored without breaking page initialization',async()=>{
+ const seed=memoryStorage(),app=setup({localStorage:seed});await tuneInUI(app,'half',negotiatedResult());
+ const valid=JSON.parse(seed.getItem(cacheKey));
+ const badMode=plain(valid);badMode.modes.half.upload.spec.mode=1;
+ const missingDirection=plain(valid);delete missingDirection.modes.half.download;
+ const wrongDuplex=plain(valid);wrongDuplex.modes.half.upload.duplex='full';
+ for(const value of ['{broken',JSON.stringify({...valid,version:99}),JSON.stringify({...valid,protocol:13}),
+  JSON.stringify(badMode),JSON.stringify(missingDirection),JSON.stringify(wrongDuplex)]){
+  const restored=setup({localStorage:memoryStorage({[cacheKey]:value})});
+  assert.equal(restored.run("transferOptions('put').spec.mode"),2);
+  assert.equal(restored.elements.get('transmission-mode').value,'half');
+ }
+});
+
+test('one damaged cached mode does not discard the other valid mode',async()=>{
+ const storage=memoryStorage(),app=setup({localStorage:storage});
+ await tuneInUI(app,'half',negotiatedResult());await tuneInUI(app,'full',negotiatedResult('full',3000));
+ const cache=JSON.parse(storage.getItem(cacheKey));cache.lastMode='half';cache.modes.half.download.spec.cp=99;
+ storage.setItem(cacheKey,JSON.stringify(cache));
+ const restored=setup({localStorage:storage});assert.equal(restored.elements.get('transmission-mode').value,'full');
+ assert.equal(restored.run("transferOptions('get').spec.low"),3500);
 });

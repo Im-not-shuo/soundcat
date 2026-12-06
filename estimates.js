@@ -13,9 +13,9 @@ function closeRetryMilliseconds(fast=true) {return Math.ceil((closeMessageSecond
 function closeLingerMilliseconds(fast=true) {return Math.ceil((2*closeMessageSeconds(fast)+1)*1000);}
 function closingSeconds(fast=true) {return 4*closeMessageSeconds(fast)+closeLingerMilliseconds(fast)/1000;}
 class TransferEstimate {
-  constructor(total,spec,window=4,{simplex=false,fullDuplex=false,now=()=>performance.now()}={}) {
+  constructor(total,spec,window=4,{simplex=false,fullDuplex=false,initial=0,now=()=>performance.now()}={}) {
     Object.assign(this,{total,spec,window,simplex,fullDuplex,now});this.started=now();this.pausedAt=null;this.paused=0;
-    this.done=0;this.frame=customProfile(spec).frame/RATE;
+    this.initial=initial;this.done=initial;this.frame=customProfile(spec).frame/RATE;
   }
   pause() {if(this.pausedAt===null)this.pausedAt=this.now();}
   resume() {if(this.pausedAt!==null){this.paused+=this.now()-this.pausedAt;this.pausedAt=null;}}
@@ -26,7 +26,8 @@ class TransferEstimate {
       Math.max(left*newFrame,(this.total-confirmed)*(CONTACT_SHORT.frame/RATE+0.02))+pending*frame:
       left*newFrame+pending*frame+Math.ceil((this.total-confirmed)/Math.min(window*PACKETS_PER_CHUNK,SHORT_WINDOW_PACKETS))*round;
     const elapsed=Math.max(0,(this.now()-this.started-this.paused)/1000);
-    const measured=this.done?left*elapsed/this.done:baseline;
+    const progressed=this.done-this.initial;
+    const measured=progressed?left*elapsed/progressed:baseline;
     return {kind:'transfer',seconds:Math.max(baseline,measured),
       staleAfter:Math.max(12,3*Math.max(frame,newFrame)+round),
       note:this.simplex?'按单工播放/接收进度估算':this.fullDuplex?'按双向并行及逐包 ACK 估算，随补发调整':'含查询开销，随补发和实际进度调整'};

@@ -2,10 +2,78 @@
 const $=id=>document.getElementById(id);
 const spectrumDisplay=new SpectrumDisplay($('input-spectrum'),$('output-spectrum'),$('input-spectrum-status'),$('output-spectrum-status'));
 const sharedFiles=new FileSelection(),receivedURLs=new Map();
+const resumeStore=new ResumeStore();
+// Translate peer errors only when displaying them; Python keeps its English messages.
+const peerErrorTranslations=new Map([
+  ['Invalid file name.','文件名无效。'],
+  ['Start block is outside this file. Blocks are numbered from 1.','起始块超出文件范围，块号从 1 开始。'],
+  ['Files must be smaller than 4 GiB.','文件必须小于 4 GiB。'],
+  ['Invalid packet index.','包编号无效。'],
+  ['Source file changed during transmission.','源文件在传输过程中发生了变化。'],
+  ['Source file was truncated during transmission.','源文件在传输过程中被截断。'],
+  ['The out directory contains more than 10000 files.','服务端 out/ 目录中的文件超过 10000 个。'],
+  ['The requested file is not available in out/.','请求的文件不在服务端 out/ 目录中，请重新获取文件列表。'],
+  ['Invalid packet count.','总包数无效。'],
+  ['A file checksum is required for resume.','断点续传需要文件校验值。'],
+  ['The partial-file directory must not be a symbolic link.','服务端的断点目录不能是符号链接。'],
+  ['Partial-file records must not be symbolic links.','服务端的断点文件不能是符号链接。'],
+  ['Invalid checkpoint.','断点记录无效。'],
+  ['Missing prefix data.','起始块之前的数据缺失。'],
+  ['No matching complete prefix for this start block. Select an earlier block or start from block 1.','未找到此起始块所需的完整前缀数据，请选择更早的块或从第 1 块重新传输。'],
+  ['A retained partial file and checksum are required for resume.','断点续传需要保留的未完成文件及其校验值。'],
+  ['Incomplete retained header.','保留的文件头不完整。'],
+  ['Invalid retained header.','保留的文件头无效。'],
+  ['Retained prefix does not match the negotiated file.','保留的数据与协商的文件不匹配。'],
+  ['Transfer identification mismatch.','传输标识不匹配。'],
+  ['Invalid data packet.','数据包无效。'],
+  ['Incomplete file header.','文件头不完整。'],
+  ['Invalid file length.','文件长度无效。'],
+  ['The received file does not match the negotiated metadata.','收到的文件与协商的信息不一致。'],
+  ['File CRC verification failed.','文件 CRC 校验失败。'],
+  ['Cannot allocate a received file name.','服务端无法为收到的文件分配文件名。'],
+  ['Invalid transfer options.','传输参数无效。'],
+  ['This server supports half-duplex sessions only.','此服务端仅支持半双工会话。'],
+  ['Invalid window or adaptive setting.','窗口或自动适应设置无效。'],
+  ['Start block must be a positive integer.','起始块必须是正整数。'],
+  ['Missing file metadata.','缺少文件信息。'],
+  ['Invalid file checksum.','文件校验值无效。'],
+  ['Invalid file metadata.','文件信息无效。'],
+  ['Invalid request.','请求无效。'],
+  ['Invalid request parameters.','请求参数无效。'],
+  ['The server is busy with another session.','服务端正在处理另一会话，请稍后重试。'],
+  ['This session has already ended.','此会话已经结束，请重新发起请求。'],
+  ['Select half-duplex on both devices.','请在两端都选择半双工模式。'],
+  ['Unsupported file operation.','不支持此文件操作。'],
+  ['File listings must start from block 1.','文件列表必须从第 1 块开始传输。'],
+  ['Missing upload metadata.','缺少上传文件信息。'],
+  ['The session does not exist or has ended.','会话不存在或已结束。'],
+  ['The session is closing.','会话正在关闭。'],
+  ['Not a tuning session.','当前不是参数协商会话。'],
+  ['Invalid probe parameters.','测试包参数无效。'],
+  ['Probe identification mismatch.','测试标识不匹配。'],
+  ['Unsupported tuning request.','不支持此协商请求。'],
+  ['A tuning session cannot start a file transfer.','参数协商不能启动文件传输。'],
+  ['The file has not been received completely.','文件尚未接收完整。'],
+  ['Close identification mismatch.','关闭请求标识不匹配。'],
+  ['Unsupported request.','不支持此请求。'],
+  ['Missing modulation profile.','缺少调制参数。'],
+  ['Profile values must be integers.','调制参数必须为整数。'],
+  ['Invalid modulation profile.','调制参数无效。'],
+  ['The frequency band must contain at least 32 carriers.','频带必须包含至少 32 个子载波，请加宽频带或增加 FFT 点数。'],
+  ['Invalid frame size.','帧长度无效。'],
+  ['A packet exceeds 30 seconds; widen the band or raise the rate.','单包超过 30 秒，请加宽频带或提高码率。'],
+]);
+function browserMessage(message){
+  let text=String(message);
+  for(const [english,chinese] of peerErrorTranslations)text=text.split(english).join(chinese);
+  return text;
+}
 let node=null,simplex=null,busy=false,remoteFiles=[],selectedPath=null,resultURL=null;
 let transmissionMode='half',simplexSettings=null;
 let settingsDirection='download',directionSettings={};
 const duplexSettings={half:directionSettings,full:{}};
+const NEGOTIATION_CACHE_KEY='soundcat.negotiated-settings.v1';
+const savedNegotiations={};
 const controls=['frequency-low','frequency-high','fft','cp','mode','fec','window','adaptive'];
 let estimateTimer=null;
 let pageLeaving=false;
@@ -64,6 +132,7 @@ function showEstimate(value){
   render();if(!value.state)estimateTimer=setInterval(render,1000);
 }
 function log(message){
+  message=browserMessage(message);
   $('status').textContent=message;const item=document.createElement('li');
   item.textContent=new Date().toLocaleTimeString()+' · '+message;$('events').prepend(item);
   while($('events').children.length>60)$('events').lastChild.remove();renderControls();
@@ -78,10 +147,48 @@ function showSettings(settings){
   for(const key of ['fft','cp','mode','fec'])$(key).value=settings.spec[key];
   if(settings.window!==undefined)$('window').value=settings.window;$('adaptive').checked=settings.adaptive;summary();
 }
+function validatedNegotiation(mode,pair) {
+  if(!['half','full'].includes(mode))throw new Error('缓存模式无效。');
+  const result={};
+  for(const direction of ['upload','download']) {
+    const settings=validateTransferOptions(pair?.[direction]);
+    if(settings.duplex!==mode)throw new Error('缓存参数模式不匹配。');
+    result[direction]=settings;
+  }
+  return result;
+}
+function saveNegotiation(mode,pair) {
+  savedNegotiations[mode]=validatedNegotiation(mode,pair);
+  try {
+    const storage=globalThis.localStorage;if(!storage)return false;
+    storage.setItem(NEGOTIATION_CACHE_KEY,JSON.stringify({version:1,protocol:PROTOCOL_VERSION,lastMode:mode,modes:savedNegotiations}));
+    return true;
+  } catch{return false;}
+}
+function restoreNegotiations() {
+  let cache;
+  try{cache=JSON.parse(globalThis.localStorage?.getItem(NEGOTIATION_CACHE_KEY)||'null');}catch{return;}
+  if(cache?.version!==1||cache.protocol!==PROTOCOL_VERSION)return;
+  for(const mode of ['half','full']) {
+    try {
+      const pair=validatedNegotiation(mode,cache.modes?.[mode]);
+      savedNegotiations[mode]=pair;
+      // Keep the saved snapshot separate from editable in-page settings.
+      Object.assign(duplexSettings[mode],validatedNegotiation(mode,pair));
+    } catch{} // A damaged mode must not prevent restoring the other one.
+  }
+  const mode=['half','full'].includes(cache.lastMode)&&savedNegotiations[cache.lastMode]?cache.lastMode:
+    ['half','full'].find(value=>savedNegotiations[value]);
+  if(!mode)return;
+  transmissionMode=mode;$('transmission-mode').value=mode;directionSettings=duplexSettings[mode];
+  showSettings(directionSettings[settingsDirection]);
+  showNegotiation('已恢复上次'+(mode==='full'?'全双工':'半双工')+'协商的上传和下载参数，可直接传输。设备或连接环境改变后请重新协商。');
+}
 function transferOptions(op){
   directionSettings[settingsDirection]=options();
   const settings=directionSettings[op==='put'?'upload':'download'];
-  return {...settings,window:settings.window??16,duplex:transmissionMode==='full'?'full':'half'};
+  const startBlock=transmissionMode==='half'&&op!=='list'?Number($('start-block').value):1;
+  return {...validateTransferOptions({...settings,window:settings.window??16,duplex:transmissionMode==='full'?'full':'half',startBlock}),window:settings.window??16};
 }
 function renderControls(){
   const oneWay=$('transmission-mode').value==='simplex',server=$('role').value==='server';
@@ -96,6 +203,13 @@ function renderControls(){
   $('simplex-stop').disabled=!simplex?.active;
   $('direction-label').hidden=oneWay;$('direction-hint').hidden=oneWay;$('simplex-settings-hint').hidden=!oneWay;$('half-status-hint').hidden=oneWay;
   for(const id of controls)$(id).disabled=active;
+  $('start-block-settings').hidden=transmissionMode!=='half'||server;
+  $('start-block').disabled=active||transmissionMode!=='half'||server;
+  const partials=resumeStore.list().filter(item=>item.received>0);
+  $('resume-status').hidden=transmissionMode!=='half'||!partials.length;
+  $('resume-status').textContent=partials.map(item=>item.name+'：已接收包数 '+item.received+'/'+item.total+
+    ' | 续传起始块 '+item.nextBlock+'。').join(' ')+
+    ' 请保持接收页面打开，刷新会清除未完成文件。';
   $('window-label').hidden=oneWay||transmissionMode==='full';
   $('window-hint').hidden=oneWay||transmissionMode==='full';
   $('full-status-hint').hidden=transmissionMode!=='full';
@@ -107,6 +221,7 @@ function renderControls(){
   const playbackOnly=oneWay&&$('simplex-role').value==='send';
   $('input-device-settings').hidden=playbackOnly;
   $('input-device').disabled=active||listening||playbackOnly;
+  $('capture-mode').disabled=active||listening||playbackOnly;
   $('refresh-input-devices').disabled=active||listening||playbackOnly;
   $('highpass-mode').disabled=active||listening||playbackOnly;
   $('highpass-frequency-label').hidden=$('highpass-mode').value!=='manual';
@@ -129,19 +244,24 @@ function renderControls(){
   $('force-stop').hidden=!cancelling;
 }
 function progress(p){$('progress').max=p.total||1;$('progress').value=p.sent;
-  $('progress-text').textContent=p.phase+' · '+p.sent+' / '+p.total+' 包 · 已确认 '+p.confirmed+' 包'+(p.resent?' · 补发 '+p.resent+' 包':'')+(p.modulation?' · 新包 '+p.modulation:'');renderControls();}
+  let text=(p.direction==='receive'?'已接收包数':'已发送包数')+' '+p.sent+'/'+p.total;
+  if(p.direction!=='receive')text+=' | 已确认包数 '+p.confirmed+'/'+p.total;
+  if(p.canResume&&Number.isInteger(p.prefixPackets)&&p.prefixPackets<p.total)
+    text+=' | 续传起始块 '+(Math.floor(p.prefixPackets/PACKETS_PER_CHUNK)+1);
+  $('progress-text').textContent=text;renderControls();}
 async function getNode(){
   if(node)return node;
-  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
-  node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
+  const transport=new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,captureMode:$('capture-mode').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);node?.stop().catch(()=>{}).finally(renderControls);}});
+  node=new SoundNode({role:$('role').value,duplex:transmissionMode,transport,files:sharedFiles,resumeStore,onStatus:log,onProgress:progress,onEstimate:showEstimate,onReceived:renderReceived});
   return node;
 }
 function getSimplex(){
-  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
+  if(!simplex)simplex=new SimplexNode({transport:new AudioTransport({gain:Number($('gain').value),inputDeviceId:$('input-device').value,captureMode:$('capture-mode').value,onInput:showInput,onState:showAudioState,highpass:filterOptions(),onFilter:showFilter,onSpectrum:value=>spectrumDisplay.setSource(value),onError:error=>{log(error.message);simplex?.stop().catch(()=>{}).finally(renderControls);}}),
     onStatus:log,onProgress:progress,onEstimate:showEstimate,onFeedback:text=>{$('simplex-feedback').textContent=text;},
     onFile:result=>saveLink(new Blob([result.content]),result.name)});
   simplex.transport.gain=Number($('gain').value);simplex.transport.setHighpass(filterOptions());
   simplex.transport.setInputDevice($('input-device').value);
+  simplex.transport.setCaptureMode($('capture-mode').value);
   return simplex;
 }
 function cell(row,text){const td=document.createElement('td');td.textContent=text;row.append(td);return td;}
@@ -199,7 +319,7 @@ $('refresh-input-devices').addEventListener('click',()=>action(async()=>{
     throw new Error('当前浏览器无法列出音频输入，请使用 HTTPS 页面和支持麦克风权限的浏览器。');
   busy=true;renderControls();let stream;
   try {
-    stream=await navigator.mediaDevices.getUserMedia(inputConstraints());
+    stream=await navigator.mediaDevices.getUserMedia(inputConstraints('',$('capture-mode').value));
     await refreshInputDevices();
     $('input-device-status').textContent='设备列表已刷新，请选择与其他 App 相同的输入，再开始监听。';
   } finally{stream?.getTracks().forEach(track=>track.stop());busy=false;}
@@ -207,6 +327,11 @@ $('refresh-input-devices').addEventListener('click',()=>action(async()=>{
 $('input-device').addEventListener('change',()=>action(async()=>{
   const id=$('input-device').value;node?.transport.setInputDevice(id);simplex?.transport.setInputDevice(id);
   $('input-device-status').textContent='输入选择已更改，下次开启监听时生效。';
+}));
+$('capture-mode').addEventListener('change',()=>action(async()=>{
+  const mode=$('capture-mode').value;
+  node?.transport.setCaptureMode(mode);simplex?.transport.setCaptureMode(mode);
+  $('input-device-status').textContent='采集模式已更改，下次开启监听时生效。请核对输入频谱和浏览器报告的设置。';
 }));
 navigator.mediaDevices?.addEventListener?.('devicechange',()=>refreshInputDevices().catch(()=>{}));
 refreshInputDevices().catch(()=>{});
@@ -237,13 +362,17 @@ $('auto-negotiate').addEventListener('click',()=>action(async()=>{
     const n=await getNode(),result=await n.negotiate({thorough:$('tuning-depth').value==='thorough'});
     for(const direction of ['upload','download'])directionSettings[direction]=result[direction].options;
     showSettings(directionSettings[settingsDirection]);
-    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。',result);
+    const saved=saveNegotiation(transmissionMode,directionSettings);
+    showNegotiation('已分别应用上传和下载参数（估计速率非保证速率）。'+
+      (saved?' 已保存，下次打开自动恢复。':' 本次参数已应用，但浏览器无法保存，下次打开需重新协商。'),result);
   }catch(error){showNegotiation('协商未完成，保留原传输参数。');throw error;}
   finally{busy=false;if(node){await node.stop(true);node=null;}renderControls();}
 }));
 $('cancel').addEventListener('click',()=>action(async()=>{if(node)await node.cancel();if(simplex?.active){await simplex.stop();log('单工任务已取消。');}}));
 $('force-stop').addEventListener('click',()=>action(async()=>{
-  const current=node;if(current)await current.stop(true);if(node===current)node=null;
+  const current=node;
+  if(current?.role==='server'){current.forceCancel();return;}
+  if(current)await current.stop(true);if(node===current)node=null;
   log('已强制停止本机，未确认对端关闭。');
 }));
 $('transmission-mode').addEventListener('change',()=>action(async()=>{
@@ -286,4 +415,5 @@ window.addEventListener('pagehide',()=>{pageLeaving=true;screenAwake.setActive(f
 if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia)$('warning').textContent='麦克风需要 HTTPS 或本机 localhost。请通过 HTTPS 静态页面打开；文件选择和声波通信均在浏览器中运行。';
 directionSettings.upload=options();directionSettings.download=options();simplexSettings=options();
 for(const direction of ['upload','download'])duplexSettings.full[direction]=validateTransferOptions({...options(),duplex:'full'});
+restoreNegotiations();
 summary();renderControls();renderShared();renderReceived();

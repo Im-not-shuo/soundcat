@@ -859,10 +859,12 @@ class FileAssembler {
     if (!transfer.blocks.has(packet.index)) {
       transfer.blocks.set(packet.index, packet.block);
       if (++transfer.chunkPackets[chunk] === needed) transfer.completeChunks++;
+      transfer.prefixPackets??=0;
+      while(transfer.blocks.has(transfer.prefixPackets))transfer.prefixPackets++;
     }
     const result = {
       received: transfer.blocks.size, total: transfer.count,
-      completeChunks: transfer.completeChunks, chunkPackets: transfer.chunkPackets
+      completeChunks: transfer.completeChunks, chunkPackets: transfer.chunkPackets,prefixPackets:transfer.prefixPackets??0
     };
     if (result.received !== result.total) return result;
     const last = transfer.blocks.get(transfer.count - 1);
@@ -927,6 +929,13 @@ function chunkRanges(numbers) {
     ranges.push(first === numbers[i] ? String(first) : first + '-' + numbers[i]);
   }
   return ranges.join(',');
+}
+
+function resumeOffset(startBlock,count) {
+  const block=startBlock??1;
+  if(!Number.isInteger(block)||block<1||block>Math.ceil(count/PACKETS_PER_CHUNK))
+    throw new Error('起始块超出文件范围，块号从 1 开始。');
+  return (block-1)*PACKETS_PER_CHUNK;
 }
 
 function requestedChunks(input, transfer) {
