@@ -36,7 +36,9 @@ class FrozenRuntimeTests(unittest.TestCase):
                     patch.object(server.sys, 'executable', str(executable)), \
                     patch.object(server, 'request_stop', return_value=True) as stop:
                 self.assertEqual(server.main(['--stop']), 0)
-            stop.assert_called_once_with(executable.parent)
+            # Windows temp paths may use an 8.3 alias such as RUNNER~1.
+            # main() resolves the entry path before choosing its state directory.
+            stop.assert_called_once_with(executable.resolve().parent)
 
 
 if __name__ == '__main__':
