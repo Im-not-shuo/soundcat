@@ -341,3 +341,38 @@ this repository's browser tests. Node.js is not a runtime dependency of the
 Python server. Automated tests cover wire compatibility and simulated
 transfers; real microphone/speaker tests are still necessary on each target
 machine and audio route.
+## Cython 发行包（Linux / Windows）
+
+在目标系统安装 Python 3.12、C 编译器（Linux：GCC 与 Python 开发头文件；Windows：Visual Studio Build Tools 的“使用 C++ 的桌面开发”），然后在仓库根目录运行：
+
+```sh
+python -m venv .local/build-env
+# Linux
+.local/build-env/bin/python -m pip install -r requirements-build.txt
+.local/build-env/bin/python tools/build_release.py
+# Windows PowerShell
+.local/build-env/Scripts/python.exe -m pip install -r requirements-build.txt
+.local/build-env/Scripts/python.exe tools/build_release.py
+```
+
+产物为 `dist/<系统>-<架构>/python.zip`，解压后需保留整个 `python/` 目录及 `_internal/` 依赖目录。无需在目标电脑安装 Python 或 NumPy。Linux 仍需要系统 ALSA 库；不能保证在比构建系统更旧的 glibc 上运行。Windows 包必须在 Windows 上编译，Linux 包必须在 Linux 上编译，CPU 架构也需匹配。
+
+`.github/workflows/python-release.yml` 提供 Linux x86_64 和 Windows x64 的独立构建与测试，可手动触发或推送 `python-v*` 标签触发。工作流仅上传构建附件。
+
+发行版核心经过 AST 转换后由 Cython 编译为原生扩展，再由 PyInstaller 收集解释器和依赖。转换删除注释、文档字符串及命令帮助/版本信息，随机重命名可安全改名的内部标识符，并编码字符串及字节常量；关闭签名、源码注释和调试符号。源码、生成的 C 文件和名称映射不进入发行包。`build/` 下的名称映射和扩展副本仅用于开发测试，请勿分发。
+
+这是代码混淆，不是不可逆加密：解码逻辑也在程序内，运行时仍能提取字符串；协议字段、Python/NumPy/系统 API 名称、必要的属性/关键字参数和依赖文件仍可被分析。不能保证“任何字符串、变量名或功能都无法泄露”。第三方许可证随包保留。
+
+可执行文件名为 Linux 的 `python`、Windows 的 `python.exe`，进程映像使用该名称；不同系统管理工具可能显示扩展名或其他元数据。程序的路径、命令行和依赖仍可查看。
+
+发行版标准输出、标准错误及原生音频库诊断均重定向为空，`-h`、`--help`、`--version`、非法参数均静默退出。发行版禁用 `-v` / `--verbose`、`--list-devices` 和交互式 `--config`；仍可用 `--config <JSON路径>` 导入配置，以及使用原有 `--stop`、`--simplex` 等操作选项。无参数运行仍启动后台服务。退出码：0 表示命令完成，1 表示运行失败，2 表示参数错误；后台启动命令返回 0 仅表示已发起启动，不保证音频设备成功打开。默认不生成诊断日志，排障请使用源码版。单工发送建议指定 `--file` 并提供所需反馈参数，以避免进入交互选择。
+
+配置、`in/`、`out/` 和进程锁保存在可执行文件旁，而不是 `_internal/`。这些运行时文件沿用原名称。安装目录需要可写。源码版仍保留原有帮助与诊断功能。
+
+在 Linux x86_64 上验证示例（其他系统/架构请替换目录与可执行文件名）：
+
+```sh
+python tools/check_release.py build/linux-x86_64 dist/linux-x86_64/python/python
+```
+
+该检查使用编译扩展运行协议、浏览器互通、文件校验、后台锁与 Windows 音频 API 模拟测试，再移动发行目录验证静默命令、退出码与配置路径。Linux 安装 ALSA 时，还用 null 设备验证实际后台启动、`python` 进程名及停止，不访问麦克风或扬声器。音频硬件端到端测试仍需在目标设备执行。

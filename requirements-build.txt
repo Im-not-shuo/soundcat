@@ -1,0 +1,5 @@
+-r requirements.txt
+Cython>=3.0,<4
+pyinstaller>=6.11,<7
+setuptools>=70
+wheel

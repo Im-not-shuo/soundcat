@@ -1,0 +1,38 @@
+name: Python native release
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['python-v*']
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            executable: python
+          - os: windows-2022
+            target: win32-amd64
+            executable: python.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: python -m pip install -r requirements-build.txt
+      - run: python -m unittest discover -s tests -p "test_release_transform.py"
+      - run: python -m unittest discover -s tests -p "test_frozen_runtime.py"
+      - run: python tools/build_release.py
+      - run: python tools/check_release.py build/${{ matrix.target }} dist/${{ matrix.target }}/python/${{ matrix.executable }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-${{ matrix.target }}
+          path: dist/${{ matrix.target }}/python.zip
+          if-no-files-found: error

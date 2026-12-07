@@ -2159,12 +2159,17 @@ def launch(script, input_device=None, capture_backend=None):
         kwargs['creationflags'] = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kwargs['start_new_session'] = True
-    command = [sys.executable, str(script), '--background-worker']
+    frozen = getattr(sys, 'frozen', False)
+    command = [sys.executable] if frozen else [sys.executable, str(script)]
+    command.append('--background-worker')
+    if frozen:
+        kwargs['env'] = dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT='1')
     if input_device is not None:
         command += ['--input-device', input_device]
     if capture_backend is not None:
         command += ['--capture-backend', capture_backend]
-    with (script.parent / 'soundcat_server.log').open('ab', buffering=0) as errors:
+    error_path = Path(os.devnull) if frozen else script.parent / 'soundcat_server.log'
+    with error_path.open('ab', buffering=0) as errors:
         subprocess.Popen(command, stderr=errors, **kwargs)
 
 
@@ -2831,7 +2836,8 @@ def main(argv=None):
         parser().error('--stop cannot be combined with transfer, configuration or device options')
     if args.list_devices and (args.simplex is not None or args.config is not None or args.background_worker):
         parser().error('--list-devices cannot be combined with transfer or configuration options')
-    root = Path(__file__).resolve().parent
+    entry = Path(sys.executable if getattr(sys, 'frozen', False) else __file__).resolve()
+    root = entry.parent
     if args.stop:
         try:
             requested = request_stop(root)
@@ -2844,9 +2850,11 @@ def main(argv=None):
             return 1
     if not args.verbose and not args.background_worker and not args.list_devices and args.config is None and args.simplex is None:
         try:
-            launch(Path(__file__), input_device=args.input_device, capture_backend=args.capture_backend)
+            launch(entry, input_device=args.input_device, capture_backend=args.capture_backend)
             return 0
         except OSError as error:
+            if getattr(sys, 'frozen', False):
+                return 1
             try:
                 with (root / 'soundcat_server.log').open('a', encoding='ascii', errors='backslashreplace') as log:
                     log.write('Startup error: ' + str(error) + '\n')

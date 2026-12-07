@@ -9,3 +9,6 @@ soundcat_config.json
 .soundcat-server.*
 in/
 out/
+build/
+dist/
+*.egg-info/
